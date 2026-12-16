@@ -1,114 +1,223 @@
-//! Lets clicks on the skin's transparent pixels reach the windows behind it.
-//!
-//! macOS gives a transparent window every click inside its frame. While the
-//! pointer is over a see-through pixel, the window ignores the mouse and the app
-//! checks the pointer's position until it returns to the skin or leaves the frame.
+//! AppKit calls these functions on the main thread. The window never owns a
+//! pointer to State. Workers only enqueue a wake-up on the main dispatch queue.
 
-use std::cell::Cell;
-use std::ffi::{CStr, c_char, c_void};
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Point {
-    x: f64,
-    y: f64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Rect {
-    origin: Point,
-    size: Point,
-}
-
-#[link(name = "objc")]
-unsafe extern "C" {
-    fn sel_registerName(name: *const c_char) -> *const c_void;
-    fn objc_getClass(name: *const c_char) -> *mut c_void;
-    fn objc_msgSend();
-}
-
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {}
+use crate::config::Config;
+use crate::layout;
+use crate::list::Mode;
+use crate::player::State;
+use crate::{chapters, list, view, viz};
+use rune_core::{Key, KeyEvent, Mods};
+use std::cell::RefCell;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 thread_local! {
-    static WINDOW: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
-    static IGNORING: Cell<bool> = const { Cell::new(false) };
+    static PLAYER: RefCell<State> = RefCell::new(State::new(Config::load()));
 }
 
-fn sel(name: &CStr) -> *const c_void {
-    // SAFETY: `name` is a NUL-terminated selector name.
-    unsafe { sel_registerName(name.as_ptr()) }
+pub enum Phase {
+    Down,
+    Move,
+    Up,
 }
 
-/// Remembers the NSWindow behind Rune's view. Call on the main thread.
-pub fn attach(handle: &rune::WindowHandle) {
-    let _ = handle.with_raw_handle(|raw| {
-        if let rune::raw_window_handle::RawWindowHandle::AppKit(appkit) = raw.as_raw() {
-            // SAFETY: objc_msgSend called with the signature of `-[NSView window]`.
-            let send: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
-                unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
-            let window = unsafe { send(appkit.ns_view.as_ptr(), sel(c"window")) };
-            WINDOW.set(window);
-            IGNORING.set(false);
+#[repr(u32)]
+pub enum Action {
+    None,
+    Minimize,
+    Quit,
+    Drag,
+    ListMenu,
+    Folder,
+}
+
+#[repr(C)]
+struct Options {
+    scale: f32,
+    top: bool,
+    scanning: bool,
+    mode: u32,
+    viz: usize,
+}
+
+unsafe extern "C" {
+    fn hs_run(width: f32, height: f32, x: f64, y: f64, duration: f32);
+    fn hs_wake();
+    fn hs_set_directory(path: *const c_char);
+    fn hs_add_preset(name: *const c_char);
+    fn hs_add_item(menu: *mut c_void, label: *const c_char, id: *const c_char, checked: bool);
+    fn hs_thumbnail(data: *const u8, len: usize, pixels: *mut u8, w: usize, h: usize) -> bool;
+}
+
+pub fn run() {
+    let [x, y] = PLAYER.with_borrow(|s| s.cfg.window_pos.unwrap_or([f64::NAN; 2]));
+    unsafe { hs_run(layout::VIEW_W, layout::VIEW_H, x, y, layout::SLIDE_SECS) }
+}
+
+pub fn thumbnail(data: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
+    let mut pixels = vec![0; w * h * 4];
+    // ImageIO finishes decoding before returning and retains neither slice.
+    unsafe { hs_thumbnail(data.as_ptr(), data.len(), pixels.as_mut_ptr(), w, h) }.then_some(pixels)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn hs_start() {
+    for name in viz::PRESETS {
+        let name = CString::new(name).unwrap();
+        unsafe { hs_add_preset(name.as_ptr()) }
+    }
+    PLAYER.with_borrow_mut(|s| s.setup(Arc::new(|| unsafe { hs_wake() })));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn hs_options() -> Options {
+    PLAYER.with_borrow(|s| Options {
+        scale: s.scale(),
+        top: s.cfg.always_on_top,
+        scanning: s.scanning.is_some(),
+        mode: match s.list.mode {
+            Mode::Queue => 0,
+            Mode::All => 1,
+            _ => 2,
+        },
+        viz: s.cfg.viz,
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn hs_directory() {
+    PLAYER.with_borrow(|s| {
+        if let Some(path) = &s.cfg.music_dir
+            && let Ok(path) = CString::new(path.as_os_str().as_bytes())
+        {
+            unsafe { hs_set_directory(path.as_ptr()) }
         }
     });
 }
 
-pub fn detach() {
-    WINDOW.set(std::ptr::null_mut());
-    IGNORING.set(false);
+#[unsafe(no_mangle)]
+extern "C" fn hs_tick(repaint: bool) -> f64 {
+    PLAYER.with_borrow_mut(|s| {
+        let clock = crate::player::now();
+        let mut next = f64::INFINITY;
+        let changed = s.poll(clock, &mut |deadline| next = next.min(deadline));
+        view::draw(s, changed || repaint);
+        next - clock
+    })
 }
 
-/// The pointer in window points from the top-left, and whether it is inside the frame.
-pub fn pointer() -> Option<(f32, f32, bool)> {
-    let window = WINDOW.get();
-    if window.is_null() {
-        return None;
-    }
-    // SAFETY: objc_msgSend with the signatures of `+[NSEvent mouseLocation]` and
-    // `-[NSWindow frame]`; on arm64 both structs return in floating-point registers.
-    let (mouse, frame) = unsafe {
-        let point: unsafe extern "C" fn(*mut c_void, *const c_void) -> Point =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        let rect: unsafe extern "C" fn(*mut c_void, *const c_void) -> Rect =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        (point(objc_getClass(c"NSEvent".as_ptr()), sel(c"mouseLocation")), rect(window, sel(c"frame")))
-    };
-    let x = mouse.x - frame.origin.x;
-    let y = frame.origin.y + frame.size.y - mouse.y;
-    let inside = x >= 0.0 && y >= 0.0 && x < frame.size.x && y < frame.size.y;
-    Some((x as f32, y as f32, inside))
+#[unsafe(no_mangle)]
+extern "C" fn hs_move(x: f64, y: f64) {
+    PLAYER.with_borrow_mut(|s| s.moved_to((x, y)));
 }
 
-/// Whether the window lets the mouse through. Returns false without a window.
-pub fn set_click_through(through: bool) -> bool {
-    let window = WINDOW.get();
-    if window.is_null() {
-        return false;
-    }
-    if IGNORING.get() != through {
-        // SAFETY: objc_msgSend with the signature of `-[NSWindow setIgnoresMouseEvents:]`.
-        unsafe {
-            let set: unsafe extern "C" fn(*mut c_void, *const c_void, bool) =
-                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-            set(window, sel(c"setIgnoresMouseEvents:"), through);
+#[unsafe(no_mangle)]
+extern "C" fn hs_save() {
+    PLAYER.with_borrow_mut(State::save);
+}
+
+// Build native menu items only when requested. AppKit copies both strings
+// before returning, and owns the menus throughout this call.
+#[unsafe(no_mangle)]
+extern "C" fn hs_playback_menus(book: *mut c_void, recent: *mut c_void) -> bool {
+    let add = |menu, label: String, id: String, checked| {
+        if let (Ok(label), Ok(id)) = (CString::new(label), CString::new(id)) {
+            unsafe { hs_add_item(menu, label.as_ptr(), id.as_ptr(), checked) };
         }
-        IGNORING.set(through);
-    }
-    through
+    };
+    PLAYER.with_borrow(|s| {
+        let current = s.current_chapter();
+        for (i, chapter) in s.chapters.iter().enumerate() {
+            let id = format!("chapter:{}:{i}", s.engine.generation());
+            add(book, chapters::menu_label(chapter), id, current == Some(i));
+        }
+        for entry in &s.cfg.recent {
+            if s.engine.status == crate::audio::Status::Playing && s.engine.path() == Some(&entry.path) {
+                continue;
+            }
+            let Some(path) = entry.path.to_str() else { continue };
+            let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+            let name =
+                if s.cfg.recent.iter().any(|r| r.path != entry.path && r.path.file_name() == entry.path.file_name()) {
+                    path
+                } else {
+                    &name
+                };
+            let label = format!("{}   {name}", list::clock(entry.seconds));
+            add(recent, label, format!("resume:{path}"), false);
+        }
+        s.current.is_some()
+    })
 }
 
-/// Floats the window above others (NSFloatingWindowLevel) or returns it to normal.
-pub fn set_floating(on: bool) {
-    let window = WINDOW.get();
-    if window.is_null() {
-        return;
-    }
-    // SAFETY: objc_msgSend with the signature of `-[NSWindow setLevel:]` (NSInteger).
-    unsafe {
-        let set: unsafe extern "C" fn(*mut c_void, *const c_void, isize) =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        set(window, sel(c"setLevel:"), if on { 3 } else { 0 });
+#[unsafe(no_mangle)]
+extern "C" fn hs_hover(x: f32, y: f32, changed: &mut bool) -> bool {
+    PLAYER.with_borrow_mut(|s| {
+        let hit = s.hit(x, y);
+        *changed = hit != s.hover;
+        s.hover = hit;
+        hit.is_some() || s.pressed.is_some()
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn hs_drag(phase: u32, x: f32, y: f32, clicks: u32) -> Action {
+    let phase = match phase {
+        0 => Phase::Down,
+        1 => Phase::Move,
+        2 => Phase::Up,
+        _ => return Action::None,
+    };
+    PLAYER.with_borrow_mut(|s| s.drag(phase, x, y, clicks))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn hs_scroll(dy: f32) -> bool {
+    PLAYER.with_borrow_mut(|s| s.wheel(dy))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn hs_key(code: u16, text: *const c_char, cmd: bool, ctrl: bool) -> bool {
+    let key = match code {
+        123 => Key::Left,
+        124 => Key::Right,
+        125 => Key::Down,
+        126 => Key::Up,
+        36 | 76 => Key::Enter,
+        53 => Key::Escape,
+        51 => Key::Backspace,
+        _ if text.is_null() => return false,
+        _ => Key::Text(unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()),
+    };
+    let ev = KeyEvent { key, mods: Mods { cmd, ctrl, ..Mods::NONE } };
+    PLAYER.with_borrow_mut(|s| s.key(&ev))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn hs_menu(id: *const c_char) {
+    let id = unsafe { CStr::from_ptr(id) }.to_string_lossy();
+    PLAYER.with_borrow_mut(|s| s.menu(&id));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn hs_drop(paths: *const *const c_char, count: usize) {
+    // The sending NSArray holds these file-system representations for this call.
+    let paths: Vec<PathBuf> = unsafe { std::slice::from_raw_parts(paths, count) }
+        .iter()
+        .map(|p| std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(*p) }.to_bytes()).into())
+        .collect();
+    PLAYER.with_borrow_mut(|s| s.drop_files(&paths));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn image_io_returns_a_screen_sized_thumbnail() {
+        let cover = super::thumbnail(include_bytes!("../skin/head.bmp"), 216, 159).unwrap();
+        assert_eq!(cover.len(), 216 * 159 * 4);
+        assert_eq!(&cover[..4], &[0; 4]); // Letterbox
+        assert!(cover.iter().any(|v| *v != 0));
     }
 }

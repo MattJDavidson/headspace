@@ -4,11 +4,11 @@
 //! copied for the visualizations in step with what reaches the speakers.
 
 use crate::dsp::{Biquad, EQ_FREQS};
-use rune::{AudioEvent, AudioOutput, AudioOutputSpec, SampleFormat, Waker};
+use rune_core::Waker;
+use rune_media::{AudioEvent, AudioOutput, AudioOutputSpec, SampleFormat};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
@@ -22,10 +22,9 @@ use symphonia::core::units::Time;
 
 /// Mono samples kept for the visualizations: enough to cover the output buffer
 /// at 96 kHz plus one analysis window.
-const TAP_LEN: usize = 1 << 16;
+const TAP_LEN: usize = 1 << 14;
 /// Audio queued ahead of the speakers. Equalizer changes are heard after this.
-const BUFFER: Duration = Duration::from_millis(350);
-const CHUNK_FRAMES: usize = 2048;
+const BUFFER: Duration = Duration::from_millis(120);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -57,6 +56,7 @@ pub struct Shared {
     eq_rev: AtomicU32,
     balance: AtomicU32,
     output: Mutex<Option<Output>>,
+    paused: AtomicBool,
     tap: Mutex<Tap>,
     /// Seconds into the track at which the output's clock last reset.
     base: Mutex<f64>,
@@ -74,18 +74,17 @@ impl Shared {
     }
 }
 
-enum Command {
-    Seek(f64),
-}
-
 struct Worker {
-    commands: Sender<Command>,
-    stop: Arc<AtomicBool>,
+    path: PathBuf,
+    stop: AtomicBool,
+    // Keep the latest destination visible to the UI until the decoder has
+    // reset the output clock. Rapid skips can replace a seek still in flight.
+    seek: Mutex<Option<f64>>,
 }
 
 pub struct Engine {
     shared: Arc<Shared>,
-    worker: Option<Worker>,
+    worker: Option<Arc<Worker>>,
     generation: u64,
     pub status: Status,
     volume: f32,
@@ -99,6 +98,7 @@ impl Engine {
                 eq_rev: AtomicU32::new(0),
                 balance: AtomicU32::new(0f32.to_bits()),
                 output: Mutex::new(None),
+                paused: AtomicBool::new(false),
                 tap: Mutex::new(Tap { buf: vec![0.0; TAP_LEN], written: 0 }),
                 base: Mutex::new(0.0),
                 eof_generation: AtomicU64::new(0),
@@ -125,24 +125,30 @@ impl Engine {
     /// Plays `path` from `start` seconds, replacing what was playing.
     pub fn open(&mut self, path: &Path, start: f64) {
         self.halt_worker();
+        self.shared.paused.store(false, Relaxed);
         self.generation += 1;
-        let (tx, rx) = channel();
-        let stop = Arc::new(AtomicBool::new(false));
+        let worker =
+            Arc::new(Worker { path: path.to_owned(), stop: AtomicBool::new(false), seek: Mutex::new(Some(start)) });
         let job = Job {
-            path: path.to_owned(),
             generation: self.generation,
-            start,
             volume: self.volume,
             shared: self.shared.clone(),
-            commands: rx,
-            stop: stop.clone(),
+            worker: worker.clone(),
         };
         std::thread::Builder::new()
             .name("headspace-decode".into())
             .spawn(move || job.run())
             .expect("spawn decoder thread");
-        self.worker = Some(Worker { commands: tx, stop });
+        self.worker = Some(worker);
         self.status = Status::Playing;
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.worker.as_ref().map(|w| w.path.as_path())
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     fn with_output(&self, f: impl FnOnce(&AudioOutput)) {
@@ -153,6 +159,7 @@ impl Engine {
 
     pub fn pause(&mut self) {
         if self.status == Status::Playing {
+            self.shared.paused.store(true, Relaxed);
             self.with_output(|o| o.pause());
             self.status = Status::Paused;
         }
@@ -160,6 +167,7 @@ impl Engine {
 
     pub fn resume(&mut self) {
         if self.status == Status::Paused {
+            self.shared.paused.store(false, Relaxed);
             self.with_output(|o| o.play());
             self.status = Status::Playing;
         }
@@ -177,7 +185,7 @@ impl Engine {
 
     pub fn seek(&mut self, secs: f64) {
         if let Some(w) = &self.worker {
-            let _ = w.commands.send(Command::Seek(secs.max(0.0)));
+            *w.seek.lock().unwrap() = Some(secs.max(0.0));
         }
     }
 
@@ -186,8 +194,13 @@ impl Engine {
         if self.status == Status::Stopped {
             return 0.0;
         }
-        let base = *self.shared.base.lock().unwrap();
+        if let Some(w) = &self.worker
+            && let Some(target) = *w.seek.lock().unwrap()
+        {
+            return target;
+        }
         let guard = self.shared.output.lock().unwrap();
+        let base = *self.shared.base.lock().unwrap();
         match guard.as_ref() {
             Some(out) => base + out.audio.heard_frames() as f64 / out.rate as f64,
             None => base,
@@ -221,20 +234,17 @@ impl Engine {
     /// Track ends and errors since the last call.
     pub fn events(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
-        if let Some((generation, msg)) = self.shared.error.lock().unwrap().take() {
-            if generation == self.generation {
-                self.status = Status::Stopped;
-                events.push(Event::Error(msg));
-            }
+        if let Some((generation, msg)) = self.shared.error.lock().unwrap().take()
+            && generation == self.generation
+        {
+            self.status = Status::Stopped;
+            events.push(Event::Error(msg));
         }
         let mut ended = false;
         self.with_output(|o| {
             ended = o.take_events().iter().any(|e| matches!(e, AudioEvent::Ended));
         });
-        if ended
-            && self.status == Status::Playing
-            && self.shared.eof_generation.load(Relaxed) == self.generation
-        {
+        if ended && self.status == Status::Playing && self.shared.eof_generation.load(Relaxed) == self.generation {
             self.status = Status::Stopped;
             events.push(Event::Ended);
         }
@@ -316,13 +326,10 @@ impl Dsp {
 }
 
 struct Job {
-    path: PathBuf,
     generation: u64,
-    start: f64,
     volume: f32,
     shared: Arc<Shared>,
-    commands: Receiver<Command>,
-    stop: Arc<AtomicBool>,
+    worker: Arc<Worker>,
 }
 
 struct Stream {
@@ -343,11 +350,7 @@ fn open_stream(path: &Path) -> Result<Stream, String> {
         .format(&hint, mss, &options, &MetadataOptions::default())
         .map_err(|e| format!("unsupported file: {e}"))?;
     let format = probed.format;
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or("no audio track")?;
+    let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or("no audio track")?;
     let decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("unsupported codec: {e}"))?;
@@ -356,10 +359,13 @@ fn open_stream(path: &Path) -> Result<Stream, String> {
 
 impl Job {
     fn stopped(&self) -> bool {
-        self.stop.load(Relaxed)
+        self.worker.stop.load(Relaxed)
     }
 
     fn fail(&self, msg: String) {
+        if self.stopped() {
+            return;
+        }
         *self.shared.error.lock().unwrap() = Some((self.generation, msg));
         self.shared.wake();
     }
@@ -367,6 +373,9 @@ impl Job {
     /// Reuses the open output when the format matches, otherwise opens a new one.
     fn output_for(&self, rate: u32, channels: u16) -> Result<AudioOutput, String> {
         let mut guard = self.shared.output.lock().unwrap();
+        if self.stopped() {
+            return Err("playback cancelled".into());
+        }
         if let Some(out) = guard.as_ref().filter(|o| o.rate == rate && o.channels == channels) {
             out.audio.pause();
             out.audio.flush();
@@ -392,30 +401,29 @@ impl Job {
     }
 
     fn reset_clock(&self, out: &AudioOutput, secs: f64) {
+        // Serialize with pause/stop and replacement workers. A seek while
+        // paused should refill the queue without restarting the speakers.
+        let _guard = self.shared.output.lock().unwrap();
+        if self.stopped() {
+            return;
+        }
         out.flush();
         *self.shared.base.lock().unwrap() = secs;
-        let mut tap = self.shared.tap.lock().unwrap();
-        tap.written = 0;
+        self.shared.tap.lock().unwrap().written = 0;
+        if !self.shared.paused.load(Relaxed) {
+            out.play();
+        }
     }
 
-    /// Pushes as much of `pending` as the output takes, feeding the tap with it.
-    fn push(&self, out: &AudioOutput, pending: &mut Vec<f32>, channels: usize) {
-        if pending.is_empty() {
-            return;
-        }
-        // Hold the output lock so a replaced worker can never push after the new
-        // one has flushed.
+    /// Returns the number of interleaved samples accepted by the output.
+    fn push(&self, out: &AudioOutput, pending: &[f32], channels: usize) -> usize {
         let guard = self.shared.output.lock().unwrap();
         if self.stopped() || guard.is_none() {
-            return;
+            return 0;
         }
-        let Ok(frames) = out.push_f32(pending) else { return };
-        drop(guard);
-        if frames == 0 {
-            return;
-        }
+        let Ok(frames) = out.push_f32(pending) else { return 0 };
         let taken = frames * channels;
-        {
+        if taken > 0 {
             let mut tap = self.shared.tap.lock().unwrap();
             for frame in pending[..taken].chunks_exact(channels) {
                 let mono = frame.iter().sum::<f32>() / channels as f32;
@@ -424,21 +432,25 @@ impl Job {
                 tap.written += 1;
             }
         }
-        pending.drain(..taken);
+        taken
     }
 
     fn run(self) {
-        let mut s = match open_stream(&self.path) {
+        let mut s = match open_stream(&self.worker.path) {
             Ok(s) => s,
             Err(e) => return self.fail(e),
         };
         let mut output: Option<(AudioOutput, usize)> = None;
         let mut dsp: Option<Dsp> = None;
-        let mut pending: Vec<f32> = Vec::new();
+        // Keep at most one decoded packet. This is a cursor into the conversion
+        // buffer, so partial writes never copy or shift the unplayed tail.
+        let mut offset = 0;
         let mut samples: Option<SampleBuffer<f32>> = None;
         // Frames still to drop after an accurate seek lands mid-packet.
         let mut skip_until: Option<u64> = None;
-        let mut seek_to = (self.start > 0.0).then_some(self.start);
+        // The newly opened stream starts at zero. Acknowledge its position
+        // only once the first packet has established the output clock.
+        let mut applied = Some(0.0);
         // Seconds into the track where the output's clock starts counting.
         let mut base = 0.0;
         let mut at_end = false;
@@ -447,12 +459,20 @@ impl Job {
             if self.stopped() {
                 return;
             }
-            match self.commands.try_recv() {
-                Ok(Command::Seek(secs)) => seek_to = Some(secs),
-                Err(TryRecvError::Disconnected) => return,
-                Err(TryRecvError::Empty) => {}
-            }
-            if let Some(secs) = seek_to.take() {
+            let target = {
+                let mut pending = self.worker.seek.lock().unwrap();
+                if output.is_some() && applied.is_some() {
+                    if *pending == applied {
+                        *pending = None;
+                    }
+                    applied = None;
+                }
+                *pending
+            };
+            if target != applied
+                && let Some(secs) = target
+            {
+                applied = target;
                 let to = SeekTo::Time { time: Time::from(secs), track_id: Some(s.track) };
                 match s.format.seek(SeekMode::Accurate, to) {
                     Ok(seeked) => {
@@ -460,26 +480,29 @@ impl Job {
                         if let Some(d) = dsp.as_mut() {
                             d.reset();
                         }
-                        pending.clear();
+                        if let Some(buf) = &mut samples {
+                            buf.clear();
+                        }
+                        offset = 0;
                         skip_until = Some(seeked.required_ts);
                         at_end = false;
                         self.shared.eof_generation.store(0, Relaxed);
                         base = secs;
                         if let Some((out, _)) = &output {
                             self.reset_clock(out, secs);
-                            if !self.stopped() {
-                                out.play();
-                            }
                         }
                     }
                     Err(e) => eprintln!("seek failed: {e}"),
                 }
             }
 
-            if let Some((out, channels)) = &output {
-                self.push(out, &mut pending, *channels);
-                if pending.len() >= CHUNK_FRAMES * channels || at_end {
-                    let idle = at_end || out.state() == rune::AudioOutputState::Paused;
+            if let (Some((out, channels)), Some(buf)) = (&output, &samples) {
+                let data = buf.samples();
+                if offset < data.len() {
+                    offset += self.push(out, &data[offset..], *channels);
+                }
+                if offset < data.len() || at_end {
+                    let idle = at_end || self.shared.paused.load(Relaxed);
                     std::thread::sleep(Duration::from_millis(if idle { 60 } else { 15 }));
                     continue;
                 }
@@ -487,17 +510,19 @@ impl Job {
 
             let packet = match s.format.next_packet() {
                 Ok(p) => p,
-                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    match &output {
-                        Some((out, _)) => {
-                            at_end = true;
-                            self.shared.eof_generation.store(self.generation, Relaxed);
-                            out.finish();
-                            continue;
+                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => match &output {
+                    Some((out, _)) => {
+                        let _guard = self.shared.output.lock().unwrap();
+                        if self.stopped() {
+                            return;
                         }
-                        None => return self.fail("the file holds no audio".into()),
+                        at_end = true;
+                        self.shared.eof_generation.store(self.generation, Relaxed);
+                        out.finish();
+                        continue;
                     }
-                }
+                    None => return self.fail("the file holds no audio".into()),
+                },
                 Err(SymError::ResetRequired) => {
                     s.decoder.reset();
                     continue;
@@ -517,27 +542,22 @@ impl Job {
             if channels == 0 {
                 continue;
             }
+            offset = 0;
+            if let Some(until) = skip_until {
+                let ts = packet.ts();
+                if ts + decoded.frames() as u64 <= until {
+                    continue;
+                }
+                skip_until = None;
+                offset = until.saturating_sub(ts) as usize * channels;
+            }
             let buf = match samples.as_mut() {
                 Some(b) if b.capacity() >= decoded.capacity() * channels => b,
                 _ => samples.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
             };
             buf.copy_interleaved_ref(decoded);
-            let mut data = buf.samples();
 
-            if let Some(until) = skip_until {
-                let ts = packet.ts();
-                let frames = (data.len() / channels) as u64;
-                if ts + frames <= until {
-                    continue;
-                }
-                skip_until = None;
-                let drop = until.saturating_sub(ts) as usize * channels;
-                data = &data[drop.min(data.len())..];
-            }
-
-            if output.as_ref().is_none_or(|(_, c)| *c != channels)
-                || dsp.as_ref().is_none_or(|d| d.rate != spec.rate)
-            {
+            if output.as_ref().is_none_or(|(_, c)| *c != channels) || dsp.as_ref().is_none_or(|d| d.rate != spec.rate) {
                 let out = match self.output_for(spec.rate, channels as u16) {
                     Ok(o) => o,
                     Err(e) => return self.fail(e),
@@ -546,14 +566,11 @@ impl Job {
                 if self.stopped() {
                     return;
                 }
-                out.play();
                 dsp = Some(Dsp::new(spec.rate, channels));
                 output = Some((out, channels));
             }
-            let start = pending.len();
-            pending.extend_from_slice(data);
             if let Some(d) = dsp.as_mut() {
-                d.process(&self.shared, &mut pending[start..]);
+                d.process(&self.shared, &mut buf.samples_mut()[offset..]);
             }
         }
     }
@@ -600,6 +617,15 @@ mod tests {
             assert!(rms > 0.05, "{}: tap rms {rms} at {rate} Hz", file.display());
             println!("{}: {pos:.2}s heard, tap rms {rms:.2}", file.file_name().unwrap().to_string_lossy());
         }
+
+        engine.pause();
+        engine.seek(0.5);
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(engine.status, Status::Paused);
+        assert!((engine.position() - 0.5).abs() < 0.05, "paused seek advanced");
+        engine.resume();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(engine.position() > 0.7, "resume did not restart audio");
 
         // Seek near the end of the last file and hear it finish.
         let last = files.last().unwrap();

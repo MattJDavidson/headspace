@@ -3,7 +3,7 @@
 
 use crate::audio::Status;
 use crate::library::Track;
-use rune::{MediaKey, Waker};
+use rune_core::{MediaKey, Waker};
 use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;

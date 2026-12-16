@@ -187,10 +187,8 @@ pub fn hit_test(skin: &Skin, g: Geo, x: f32, y: f32) -> Option<Hit> {
         }
     }
     let (sx, sy) = (hx - SCREEN.0, hy - SCREEN.1);
-    if sx >= 0.0 && sy >= 0.0 && (sx as usize) < skin.screen_w && (sy as usize) < skin.screen_h {
-        if skin.screen_mask[sy as usize * skin.screen_w + sx as usize] {
-            return Some(Hit::Drag);
-        }
+    if skin.screen.opaque(sx, sy) {
+        return Some(Hit::Drag);
     }
 
     // The playlist drawer sits above the equalizer drawer.

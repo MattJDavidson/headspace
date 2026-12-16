@@ -2,18 +2,19 @@
 //! cache so later launches only re-read files that changed.
 
 use crate::config::{data_dir, write_atomic};
-use rune::Waker;
 use lofty::config::ParseOptions;
 use lofty::prelude::*;
 use lofty::probe::Probe;
+use rune_core::Waker;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::UNIX_EPOCH;
 
-pub const EXTENSIONS: &[&str] =
-    &["mp3", "flac", "m4a", "mp4", "aac", "wav", "aif", "aiff", "ogg", "oga", "caf"];
+pub const EXTENSIONS: &[&str] = &["mp3", "flac", "m4a", "m4b", "mp4", "aac", "wav", "aif", "aiff", "ogg", "oga", "caf"];
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Track {
@@ -35,13 +36,14 @@ impl Track {
 
 pub enum ScanMsg {
     Progress(usize),
+    Unchanged,
     Done(Vec<Track>),
 }
 
 #[derive(Serialize, Deserialize)]
-struct Cache {
-    root: PathBuf,
-    tracks: Vec<Track>,
+struct Cache<P, T> {
+    root: P,
+    tracks: T,
 }
 
 fn cache_path() -> PathBuf {
@@ -49,27 +51,22 @@ fn cache_path() -> PathBuf {
 }
 
 pub fn load_cache(root: &Path) -> Vec<Track> {
-    std::fs::read(cache_path())
+    std::fs::File::open(cache_path())
         .ok()
-        .and_then(|b| serde_json::from_slice::<Cache>(&b).ok())
+        .and_then(|file| serde_json::from_reader::<_, Cache<PathBuf, Vec<Track>>>(BufReader::new(file)).ok())
         .filter(|c| c.root == root)
         .map(|c| c.tracks)
         .unwrap_or_default()
 }
 
 fn save_cache(root: &Path, tracks: &[Track]) {
-    let cache = Cache { root: root.to_owned(), tracks: tracks.to_vec() };
-    if let Ok(json) = serde_json::to_vec(&cache) {
-        if let Err(e) = write_atomic(&cache_path(), &json) {
-            eprintln!("could not save library cache: {e}");
-        }
+    if let Err(e) = write_atomic(&cache_path(), &Cache { root, tracks }) {
+        eprintln!("could not save library cache: {e}");
     }
 }
 
 pub fn is_audio(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 fn mtime(path: &Path) -> u64 {
@@ -86,19 +83,13 @@ pub fn read_track(path: &Path) -> Track {
         path: path.to_owned(),
         title: stem,
         artist: String::from("Unknown Artist"),
-        album: path
-            .parent()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        album: path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
         disc: 0,
         number: 0,
         secs: 0.0,
         mtime: mtime(path),
     };
-    let parsed = Probe::open(path)
-        .map(|p| p.options(ParseOptions::new().read_cover_art(false)))
-        .and_then(|p| p.read());
+    let parsed = Probe::open(path).map(|p| p.options(ParseOptions::new().read_cover_art(false))).and_then(|p| p.read());
     if let Ok(file) = parsed {
         track.secs = file.properties().duration().as_secs_f32();
         if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
@@ -124,11 +115,13 @@ pub fn sort(tracks: &mut [Track]) {
 }
 
 /// Scans `root` on a background thread.
-pub fn spawn_scan(root: PathBuf, cached: Vec<Track>, wake: Waker) -> Receiver<ScanMsg> {
+pub fn spawn_scan(root: PathBuf, cached: Arc<Vec<Track>>, wake: Waker) -> Receiver<ScanMsg> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let known: HashMap<PathBuf, Track> =
-            cached.into_iter().map(|t| (t.path.clone(), t)).collect();
+        // Most scans find no changes. Retain references until a new library
+        // is actually needed, avoiding a second owned copy on warm launches.
+        let mut known: HashMap<&Path, &Track> = cached.iter().map(|t| (t.path.as_path(), t)).collect();
+        let mut unchanged = Vec::new();
         let mut tracks = Vec::new();
         for entry in walkdir::WalkDir::new(&root).follow_links(true) {
             let Ok(entry) = entry else { continue };
@@ -136,16 +129,26 @@ pub fn spawn_scan(root: PathBuf, cached: Vec<Track>, wake: Waker) -> Receiver<Sc
             if !entry.file_type().is_file() || !is_audio(path) {
                 continue;
             }
-            let track = match known.get(path) {
-                Some(t) if t.mtime == mtime(path) => t.clone(),
-                _ => read_track(path),
-            };
-            tracks.push(track);
-            if tracks.len() % 200 == 0 {
-                let _ = tx.send(ScanMsg::Progress(tracks.len()));
+            match known.remove(path) {
+                Some(t) if t.mtime == mtime(path) => unchanged.push(t),
+                _ => tracks.push(read_track(path)),
+            }
+            let count = unchanged.len() + tracks.len();
+            if count % 200 == 0 {
+                if tx.send(ScanMsg::Progress(count)).is_err() {
+                    return;
+                }
                 wake();
             }
         }
+        if tracks.is_empty() && known.is_empty() && unchanged.len() == cached.len() {
+            let _ = tx.send(ScanMsg::Unchanged);
+            wake();
+            return;
+        }
+        drop(known);
+        tracks.extend(unchanged.into_iter().cloned());
+        drop(cached);
         sort(&mut tracks);
         save_cache(&root, &tracks);
         let _ = tx.send(ScanMsg::Done(tracks));
@@ -155,17 +158,35 @@ pub fn spawn_scan(root: PathBuf, cached: Vec<Track>, wake: Waker) -> Receiver<Sc
 }
 
 /// Embedded artwork, or a cover image beside the file.
-pub fn cover_art(path: &Path) -> Option<image::RgbaImage> {
-    let embedded = lofty::read_from_path(path).ok().and_then(|file| {
-        let tag = file.primary_tag().or_else(|| file.first_tag())?;
-        let pic = tag.pictures().first()?;
-        image::load_from_memory(pic.data()).ok()
-    });
-    let beside = || {
-        let dir = path.parent()?;
-        ["cover", "folder", "front", "Cover", "Folder", "Front"].iter().find_map(|name| {
-            ["jpg", "jpeg", "png"].iter().find_map(|ext| image::open(dir.join(format!("{name}.{ext}"))).ok())
-        })
-    };
-    embedded.or_else(beside).map(|img| img.to_rgba8())
+pub fn cover_art(path: &Path, w: usize, h: usize) -> Option<Vec<u8>> {
+    if let Ok(file) = lofty::read_from_path(path)
+        && let Some(tag) = file.primary_tag().or_else(|| file.first_tag())
+        && let Some(pic) = tag.pictures().first()
+        && let Some(cover) = crate::macos::thumbnail(pic.data(), w, h)
+    {
+        return Some(cover);
+    }
+    let dir = path.parent()?;
+    for name in ["cover", "folder", "front", "Cover", "Folder", "Front"] {
+        for ext in ["jpg", "jpeg", "png"] {
+            if let Ok(bytes) = std::fs::read(dir.join(format!("{name}.{ext}")))
+                && let Some(cover) = crate::macos::thumbnail(&bytes, w, h)
+            {
+                return Some(cover);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_m4b_audiobooks_by_extension() {
+        assert!(is_audio(Path::new("Books/Volume 1.m4b")));
+        assert!(is_audio(Path::new("Volume 2.M4B")));
+        assert!(!is_audio(Path::new("Volume 2.m4b.part")));
+    }
 }

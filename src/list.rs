@@ -2,6 +2,7 @@
 //! narrowed by whatever was typed.
 
 use crate::library::Track;
+use std::borrow::Cow;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -11,17 +12,21 @@ pub enum Mode {
     Album(String),
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Target {
-    /// A library index.
+/// Store indices, not a duplicate of every track's display strings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Row {
     Track(usize),
-    Album(String),
+    Album { first: usize, count: usize },
 }
 
-pub struct Row {
-    pub text: String,
-    pub right: String,
-    pub target: Target,
+impl Row {
+    /// Format just the visible rows.
+    pub fn labels(self, library: &[Track]) -> (Cow<'_, str>, String) {
+        match self {
+            Self::Track(i) => (Cow::Borrowed(&library[i].title), clock(library[i].secs as f64)),
+            Self::Album { first, count } => (Cow::Owned(library[first].album_key()), count.to_string()),
+        }
+    }
 }
 
 pub struct List {
@@ -34,12 +39,15 @@ pub struct List {
 
 pub fn clock(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
-    format!("{}:{:02}", s / 60, s % 60)
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
 }
 
 fn matches(t: &Track, needle: &str) -> bool {
-    needle.is_empty()
-        || [&t.title, &t.artist, &t.album].iter().any(|f| f.to_lowercase().contains(needle))
+    needle.is_empty() || [&t.title, &t.artist, &t.album].iter().any(|f| f.to_lowercase().contains(needle))
 }
 
 impl List {
@@ -66,39 +74,29 @@ impl List {
 
     pub fn rebuild(&mut self, library: &[Track], queue: &[usize]) {
         let needle = self.search.to_lowercase();
-        let track_row = |i: usize| {
-            let t = &library[i];
-            Row { text: t.title.clone(), right: clock(t.secs as f64), target: Target::Track(i) }
-        };
         self.rows = match &self.mode {
             Mode::Queue => queue
                 .iter()
                 .copied()
                 .filter(|&i| i < library.len() && matches(&library[i], &needle))
-                .map(track_row)
+                .map(Row::Track)
                 .collect(),
-            Mode::All => {
-                (0..library.len()).filter(|&i| matches(&library[i], &needle)).map(track_row).collect()
-            }
+            Mode::All => (0..library.len()).filter(|&i| matches(&library[i], &needle)).map(Row::Track).collect(),
             Mode::Album(key) => (0..library.len())
                 .filter(|&i| &library[i].album_key() == key && matches(&library[i], &needle))
-                .map(track_row)
+                .map(Row::Track)
                 .collect(),
             Mode::Albums => {
                 // The library is sorted by artist then album, so an album's tracks are adjacent.
-                let mut albums: Vec<(String, usize)> = Vec::new();
-                for t in library {
-                    let key = t.album_key();
-                    match albums.last_mut() {
-                        Some((last, n)) if *last == key => *n += 1,
-                        _ => albums.push((key, 1)),
+                let mut albums = Vec::new();
+                let mut first = 0;
+                for group in library.chunk_by(|a, b| a.artist == b.artist && a.album == b.album) {
+                    if needle.is_empty() || group[0].album_key().to_lowercase().contains(&needle) {
+                        albums.push(Row::Album { first, count: group.len() });
                     }
+                    first += group.len();
                 }
                 albums
-                    .into_iter()
-                    .filter(|(key, _)| needle.is_empty() || key.to_lowercase().contains(&needle))
-                    .map(|(key, n)| Row { text: key.clone(), right: n.to_string(), target: Target::Album(key) })
-                    .collect()
             }
         };
         let max = self.rows.len().saturating_sub(1);
@@ -110,9 +108,9 @@ impl List {
     pub fn tracks(&self) -> Vec<usize> {
         self.rows
             .iter()
-            .filter_map(|r| match r.target {
-                Target::Track(i) => Some(i),
-                Target::Album(_) => None,
+            .filter_map(|r| match *r {
+                Row::Track(i) => Some(i),
+                Row::Album { .. } => None,
             })
             .collect()
     }
@@ -161,8 +159,8 @@ mod tests {
         let mut list = List::new();
         list.set_mode(Mode::Albums);
         list.rebuild(&lib, &[]);
-        let got: Vec<_> = list.rows.iter().map(|r| (r.text.as_str(), r.right.as_str())).collect();
-        assert_eq!(got, [("X — One", "2"), ("Y — Two", "1")]);
+        let got: Vec<_> = list.rows.iter().map(|r| r.labels(&lib)).collect();
+        assert_eq!(got, [("X — One".into(), "2".into()), ("Y — Two".into(), "1".into())]);
     }
 
     #[test]
@@ -172,7 +170,7 @@ mod tests {
         list.search = "mezz".into();
         list.rebuild(&lib, &[]);
         assert_eq!(list.tracks(), [0]);
-        assert_eq!(list.rows[0].right, "2:05");
+        assert_eq!(list.rows[0].labels(&lib).1, "2:05");
     }
 
     #[test]

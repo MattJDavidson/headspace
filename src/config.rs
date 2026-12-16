@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+
+const RESUME_LIMIT: usize = 10;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Resume {
+    pub path: PathBuf,
+    pub seconds: f64,
+}
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
@@ -17,6 +26,7 @@ pub struct Config {
     pub pl_open: bool,
     pub window_pos: Option<[f64; 2]>,
     pub always_on_top: bool,
+    pub recent: Vec<Resume>,
 }
 
 impl Default for Config {
@@ -32,6 +42,7 @@ impl Default for Config {
             pl_open: false,
             window_pos: None,
             always_on_top: false,
+            recent: Vec::new(),
         }
     }
 }
@@ -42,18 +53,18 @@ pub fn home() -> Option<PathBuf> {
 
 /// ~/Library/Application Support/Headspace
 pub fn data_dir() -> PathBuf {
-    home()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Library/Application Support/Headspace")
+    home().unwrap_or_else(|| PathBuf::from(".")).join("Library/Application Support/Headspace")
 }
 
 /// Writes via a temporary file so a crash never leaves half a file.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
+    let mut writer = BufWriter::new(std::fs::File::create(&tmp)?);
+    serde_json::to_writer(&mut writer, value)?;
+    writer.flush()?;
     std::fs::rename(tmp, path)
 }
 
@@ -63,16 +74,64 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        std::fs::read(Self::path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        let mut cfg: Self =
+            std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        cfg.recent.truncate(RESUME_LIMIT);
+        cfg
+    }
+
+    pub fn resume_at(&self, path: &Path, length: f64) -> f64 {
+        self.recent
+            .iter()
+            .find(|r| r.path == path)
+            .map(|r| r.seconds)
+            .filter(|&s| s > 0.0 && (length <= 0.0 || s < length))
+            .unwrap_or(0.0)
+    }
+
+    /// A zero position forgets a finished or restarted file.
+    pub fn remember(&mut self, path: &Path, seconds: f64) -> bool {
+        if self.recent.first().is_some_and(|r| r.path == path && r.seconds == seconds) {
+            return false;
+        }
+        let count = self.recent.len();
+        self.recent.retain(|r| r.path != path);
+        if seconds <= 0.0 || !seconds.is_finite() {
+            return count != self.recent.len();
+        }
+        self.recent.insert(0, Resume { path: path.to_owned(), seconds });
+        self.recent.truncate(RESUME_LIMIT);
+        true
     }
 
     pub fn save(&self) {
-        let json = serde_json::to_vec_pretty(self).expect("config serializes");
-        if let Err(e) = write_atomic(&Self::path(), &json) {
+        if let Err(e) = write_atomic(&Self::path(), self) {
             eprintln!("could not save settings: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_keeps_ten_unique_paths_across_launches() {
+        let mut cfg: Config = serde_json::from_str(r#"{"volume":42}"#).unwrap();
+        let file = |i| PathBuf::from(format!("/{i}/book.m4b"));
+        for i in 0..10 {
+            cfg.remember(&file(i), i as f64 + 1.0);
+        }
+        cfg.remember(&file(0), 42.25);
+        cfg.remember(&file(10), 5.0);
+        let mut cfg: Config = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg.recent.len(), 10);
+        assert_eq!(cfg.recent[0].path, file(10));
+        assert_eq!(cfg.resume_at(&file(1), 60.0), 0.0);
+        assert_eq!(cfg.resume_at(&file(0), 60.0), 42.25);
+        assert_eq!(cfg.resume_at(&file(0), 40.0), 0.0);
+        assert!(cfg.remember(&file(0), 0.0));
+        assert_eq!(cfg.resume_at(&file(0), 60.0), 0.0);
+        assert_eq!(cfg.recent.len(), 9);
     }
 }

@@ -1,6 +1,7 @@
 //! Visualizations, drawn on the CPU into the head's screen (216×159 pixels).
 
 use crate::dsp::{Analyzer, BINS};
+use crate::skin::Bitmap;
 
 pub const PRESETS: [&str; 6] = ["Bars", "Scope", "Spectrogram", "Tunnel", "Album Art", "Off"];
 pub const ALBUM_ART: usize = 4;
@@ -13,13 +14,13 @@ pub fn animated(preset: usize) -> bool {
 pub struct Viz {
     w: usize,
     h: usize,
-    mask: Vec<bool>,
+    mask: Bitmap,
     /// Linear-ish RGB, 0..=1, kept between frames for trails and feedback.
     accum: Vec<[f32; 3]>,
     scratch: Vec<[f32; 3]>,
     rgba: Vec<u8>,
     /// The current track's artwork, letterboxed to the screen.
-    cover: Option<Vec<[f32; 3]>>,
+    cover: Option<Vec<u8>>,
     t: f32,
 }
 
@@ -28,11 +29,7 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 fn rgb(hex: u32) -> [f32; 3] {
-    [
-        ((hex >> 16) & 0xFF) as f32 / 255.0,
-        ((hex >> 8) & 0xFF) as f32 / 255.0,
-        (hex & 0xFF) as f32 / 255.0,
-    ]
+    [((hex >> 16) & 0xFF) as f32 / 255.0, ((hex >> 8) & 0xFF) as f32 / 255.0, (hex & 0xFF) as f32 / 255.0]
 }
 
 /// The skin's greens, dark to bright.
@@ -44,23 +41,12 @@ fn ramp(v: f32) -> [f32; 3] {
 }
 
 impl Viz {
-    pub fn new(w: usize, h: usize, mask: Vec<bool>) -> Self {
-        let mut v = Self {
-            w,
-            h,
-            mask,
-            accum: vec![[0.0; 3]; w * h],
-            scratch: vec![[0.0; 3]; w * h],
-            rgba: vec![0; w * h * 4],
-            cover: None,
-            t: 0.0,
-        };
+    pub fn new(mask: Bitmap) -> Self {
+        let (w, h) = (mask.w, mask.h);
+        let mut v =
+            Self { w, h, mask, accum: Vec::new(), scratch: Vec::new(), rgba: vec![0; w * h * 4], cover: None, t: 0.0 };
         v.clear();
         v
-    }
-
-    pub fn size(&self) -> (u32, u32) {
-        (self.w as u32, self.h as u32)
     }
 
     pub fn rgba(&self) -> &[u8] {
@@ -69,56 +55,56 @@ impl Viz {
 
     /// A black screen.
     pub fn clear(&mut self) {
-        self.accum.iter_mut().for_each(|p| *p = [0.0; 3]);
-        self.finish();
+        self.accum = Vec::new();
+        self.scratch = Vec::new();
+        for (out, mask) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(self.mask.pixels.as_chunks::<4>().0) {
+            out.copy_from_slice(&[0, 0, 0, mask[3]]);
+        }
     }
 
     pub fn render(&mut self, preset: usize, an: &Analyzer, dt: f32) {
         self.t += dt;
+        if preset != 3 {
+            self.scratch = Vec::new();
+        }
+        if (1..ALBUM_ART).contains(&preset) {
+            self.accum.resize(self.w * self.h, [0.0; 3]);
+        }
         match preset {
-            0 => self.bars(an),
+            0 => return self.bars(an),
             1 => self.scope(an),
             2 => self.spectrogram(an),
             3 => self.tunnel(an),
-            ALBUM_ART => match &self.cover {
-                Some(c) => self.accum.copy_from_slice(c),
-                None => self.accum.iter_mut().for_each(|p| *p = [0.0; 3]),
-            },
-            _ => self.accum.iter_mut().for_each(|p| *p = [0.0; 3]),
+            ALBUM_ART => {
+                self.clear();
+                if let Some(cover) = &self.cover {
+                    for (out, src) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(cover.as_chunks::<4>().0) {
+                        if out[3] != 0 {
+                            out[..3].copy_from_slice(&src[..3]);
+                        }
+                    }
+                }
+                return;
+            }
+            _ => return self.clear(),
         }
         self.finish();
     }
 
-    /// Scales `img` to fit the screen, centred on black.
-    pub fn set_cover(&mut self, img: Option<&image::RgbaImage>) {
-        self.cover = img.map(|img| {
-            let (w, h) = (self.w as u32, self.h as u32);
-            let scale = (w as f32 / img.width() as f32).min(h as f32 / img.height() as f32);
-            let nw = ((img.width() as f32 * scale).round() as u32).clamp(1, w);
-            let nh = ((img.height() as f32 * scale).round() as u32).clamp(1, h);
-            let small = image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle);
-            let (ox, oy) = ((w - nw) / 2, (h - nh) / 2);
-            let mut out = vec![[0.0; 3]; self.w * self.h];
-            for (x, y, p) in small.enumerate_pixels() {
-                let a = p[3] as f32 / 255.0;
-                out[((y + oy) * w + x + ox) as usize] =
-                    [p[0] as f32 / 255.0 * a, p[1] as f32 / 255.0 * a, p[2] as f32 / 255.0 * a];
-            }
-            out
-        });
+    pub fn set_cover(&mut self, cover: Option<Vec<u8>>) {
+        self.cover = cover;
+    }
+
+    fn set_pixel(&mut self, i: usize, c: [f32; 3]) {
+        let o = &mut self.rgba[i * 4..i * 4 + 4];
+        if o[3] != 0 {
+            o[..3].copy_from_slice(&c.map(|v| (v * 255.0) as u8));
+        }
     }
 
     fn finish(&mut self) {
-        for (i, (p, &m)) in self.accum.iter().zip(&self.mask).enumerate() {
-            let o = &mut self.rgba[i * 4..i * 4 + 4];
-            if m {
-                o[0] = (p[0].clamp(0.0, 1.0) * 255.0) as u8;
-                o[1] = (p[1].clamp(0.0, 1.0) * 255.0) as u8;
-                o[2] = (p[2].clamp(0.0, 1.0) * 255.0) as u8;
-                o[3] = 255;
-            } else {
-                o.copy_from_slice(&[0, 0, 0, 0]);
-            }
+        for i in 0..self.accum.len() {
+            self.set_pixel(i, self.accum[i]);
         }
     }
 
@@ -134,7 +120,7 @@ impl Viz {
     fn bars(&mut self, an: &Analyzer) {
         const N: usize = 32;
         let (w, h) = (self.w, self.h);
-        self.accum.iter_mut().for_each(|p| *p = [0.0; 3]);
+        self.clear();
         // The screen's rounded top corners hide its edges, so keep bars off them.
         let (top, bottom) = (14usize, h - 6);
         let span = (bottom - top) as f32;
@@ -147,7 +133,7 @@ impl Viz {
             for y in (bottom - height)..bottom {
                 let c = ramp(0.35 + 0.65 * (bottom - y) as f32 / span);
                 for x in x0..x1 {
-                    self.accum[y * w + x] = c;
+                    self.set_pixel(y * w + x, c);
                 }
             }
             if peak < 0.03 {
@@ -155,7 +141,7 @@ impl Viz {
             }
             let py = bottom - ((peak * span) as usize).min(bottom - top);
             for x in x0..x1 {
-                self.accum[py.saturating_sub(1) * w + x] = rgb(0xF6FFD0);
+                self.set_pixel(py.saturating_sub(1) * w + x, rgb(0xF6FFD0));
             }
         }
     }
@@ -192,6 +178,7 @@ impl Viz {
     }
 
     fn tunnel(&mut self, an: &Analyzer) {
+        self.scratch.resize(self.accum.len(), [0.0; 3]);
         let (w, h) = (self.w as i32, self.h as i32);
         let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
         let zoom = 0.93 - an.bass * 0.05;
@@ -201,21 +188,14 @@ impl Viz {
                 let (dx, dy) = (x as f32 - cx, y as f32 - cy);
                 let sx = (cx + (dx * cos - dy * sin) * zoom) as i32;
                 let sy = (cy + (dx * sin + dy * cos) * zoom) as i32;
-                let src = if sx >= 0 && sy >= 0 && sx < w && sy < h {
-                    self.accum[(sy * w + sx) as usize]
-                } else {
-                    [0.0; 3]
-                };
+                let src =
+                    if sx >= 0 && sy >= 0 && sx < w && sy < h { self.accum[(sy * w + sx) as usize] } else { [0.0; 3] };
                 self.scratch[(y * w + x) as usize] = [src[0] * 0.9, src[1] * 0.9, src[2] * 0.9];
             }
         }
         std::mem::swap(&mut self.accum, &mut self.scratch);
         let hue = self.t * 0.15;
-        let color = [
-            0.45 + 0.35 * (hue * 6.3).sin(),
-            0.85 + 0.15 * (hue * 4.1).sin(),
-            0.25 + 0.25 * (hue * 5.2).cos(),
-        ];
+        let color = [0.45 + 0.35 * (hue * 6.3).sin(), 0.85 + 0.15 * (hue * 4.1).sin(), 0.25 + 0.25 * (hue * 5.2).cos()];
         let radius = 10.0 + an.bass * 42.0;
         let n = an.wave.len();
         for k in 0..240 {
@@ -224,6 +204,47 @@ impl Viz {
             let (x, y) = ((cx + a.cos() * r) as i32, (cy + a.sin() * r) as i32);
             for (ox, oy) in [(0, 0), (1, 0), (0, 1)] {
                 self.plot(x + ox, y + oy, [color[0] * 0.6, color[1] * 0.6, color[2] * 0.6]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skin::Skin;
+
+    #[test]
+    fn bars_use_only_the_screen_and_release_feedback_buffers() {
+        let screen = Skin::load().screen;
+        let mut viz = Viz::new(screen);
+        let mut an = Analyzer::new();
+        an.bins.fill(0.75);
+        viz.render(0, &an, 1.0 / 30.0);
+        assert!(viz.rgba().as_chunks::<4>().0.iter().any(|p| p[1] > 0));
+        assert_eq!(viz.accum.capacity(), 0);
+        viz.render(3, &an, 1.0 / 30.0);
+        assert_eq!(viz.scratch.len(), screen.w * screen.h);
+        viz.render(0, &an, 1.0 / 30.0);
+        assert_eq!(viz.scratch.capacity(), 0);
+        assert_eq!(viz.accum.capacity(), 0);
+    }
+
+    #[test]
+    fn all_presets_keep_the_original_screen_mask() {
+        let screen = Skin::load().screen;
+        let mut viz = Viz::new(screen);
+        let an = Analyzer::new();
+        viz.set_cover(Some(vec![255; screen.w * screen.h * 4]));
+        for preset in 0..PRESETS.len() {
+            viz.render(preset, &an, 1.0 / 30.0);
+            for (p, mask) in viz.rgba().as_chunks::<4>().0.iter().zip(screen.pixels.as_chunks::<4>().0) {
+                assert_eq!(p[3], mask[3]);
+                if p[3] == 0 {
+                    assert_eq!(*p, [0; 4]);
+                } else if preset == ALBUM_ART {
+                    assert_eq!(*p, [255; 4]);
+                }
             }
         }
     }
