@@ -9,15 +9,17 @@ use rune_media::{AudioEvent, AudioOutput, AudioOutputSpec, SampleFormat};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::audio::{AudioBuffer, AudioBufferRef, Signal, SignalSpec};
+use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_PCM_S16LE, DecoderOptions};
+use symphonia::core::conv::IntoSample;
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::formats::{FormatOptions, FormatReader, Packet, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use symphonia::core::sample::Sample;
 use symphonia::core::units::Time;
 
 /// Mono samples kept for the visualizations: enough to cover the output buffer
@@ -51,6 +53,47 @@ struct Tap {
     written: u64,
 }
 
+impl Tap {
+    fn read(&self, heard: u64, out: &mut [f32]) {
+        let end = heard.min(self.written);
+        // Preserve the original strict age limit. A seek invalidates the
+        // whole ring by resetting written, without touching its contents.
+        let oldest = self.written.saturating_sub(TAP_LEN as u64 - 1);
+        let count = out.len().min(end.saturating_sub(oldest) as usize);
+        let (silence, samples) = out.split_at_mut(out.len() - count);
+        silence.fill(0.0);
+        let start = (end as usize - count) % TAP_LEN;
+        let first = count.min(TAP_LEN - start);
+        samples[..first].copy_from_slice(&self.buf[start..start + first]);
+        samples[first..].copy_from_slice(&self.buf[..count - first]);
+    }
+
+    fn write(&mut self, mut samples: &[f32], channels: usize) {
+        debug_assert!(samples.len().is_multiple_of(channels));
+        while samples.len() >= channels {
+            let start = self.written as usize % TAP_LEN;
+            let count = (samples.len() / channels).min(TAP_LEN - start);
+            let dst = &mut self.buf[start..start + count];
+            let (src, rest) = samples.split_at(count * channels);
+            match channels {
+                1 => dst.copy_from_slice(src),
+                2 => {
+                    for (out, &[l, r]) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                        *out = (l + r) * 0.5;
+                    }
+                }
+                _ => {
+                    for (out, frame) in dst.iter_mut().zip(src.chunks_exact(channels)) {
+                        *out = frame.iter().sum::<f32>() / channels as f32;
+                    }
+                }
+            }
+            self.written += count as u64;
+            samples = rest;
+        }
+    }
+}
+
 pub struct Shared {
     eq: [AtomicU32; 10],
     eq_rev: AtomicU32,
@@ -80,6 +123,30 @@ struct Worker {
     // Keep the latest destination visible to the UI until the decoder has
     // reset the output clock. Rapid skips can replace a seek still in flight.
     seek: Mutex<Option<f64>>,
+    ready: Condvar,
+}
+
+impl Worker {
+    fn wake(&self) {
+        // Synchronize with the predicate check even for atomic flags.
+        let _pending = self.seek.lock().unwrap();
+        self.ready.notify_one();
+    }
+
+    fn wait(&self, paused: &AtomicBool, drained: bool) {
+        let pending = self.seek.lock().unwrap();
+        if pending.is_some() || self.stop.load(Relaxed) {
+            return;
+        }
+        if drained || paused.load(Relaxed) {
+            drop(self.ready.wait(pending).unwrap());
+        } else {
+            // Rune has no capacity notification for push streams. Once full,
+            // sleep through most of the queue, leaving 45 ms for scheduling
+            // jitter and decoding. Seek, resume and stop interrupt the wait.
+            drop(self.ready.wait_timeout(pending, BUFFER - Duration::from_millis(45)).unwrap());
+        }
+    }
 }
 
 pub struct Engine {
@@ -119,6 +186,7 @@ impl Engine {
     fn halt_worker(&mut self) {
         if let Some(w) = self.worker.take() {
             w.stop.store(true, Relaxed);
+            w.wake();
         }
     }
 
@@ -127,8 +195,12 @@ impl Engine {
         self.halt_worker();
         self.shared.paused.store(false, Relaxed);
         self.generation += 1;
-        let worker =
-            Arc::new(Worker { path: path.to_owned(), stop: AtomicBool::new(false), seek: Mutex::new(Some(start)) });
+        let worker = Arc::new(Worker {
+            path: path.to_owned(),
+            stop: AtomicBool::new(false),
+            seek: Mutex::new(Some(start)),
+            ready: Condvar::new(),
+        });
         let job = Job {
             generation: self.generation,
             volume: self.volume,
@@ -169,6 +241,9 @@ impl Engine {
         if self.status == Status::Paused {
             self.shared.paused.store(false, Relaxed);
             self.with_output(|o| o.play());
+            if let Some(w) = &self.worker {
+                w.wake();
+            }
             self.status = Status::Playing;
         }
     }
@@ -186,6 +261,7 @@ impl Engine {
     pub fn seek(&mut self, secs: f64) {
         if let Some(w) = &self.worker {
             *w.seek.lock().unwrap() = Some(secs.max(0.0));
+            w.ready.notify_one();
         }
     }
 
@@ -218,16 +294,7 @@ impl Engine {
             let o = guard.as_ref()?;
             (o.audio.heard_frames(), o.rate)
         };
-        let tap = self.shared.tap.lock().unwrap();
-        let end = heard.min(tap.written);
-        let n = out.len() as u64;
-        for (i, s) in out.iter_mut().enumerate() {
-            let frame = (end + i as u64).checked_sub(n);
-            *s = match frame {
-                Some(f) if tap.written - f < TAP_LEN as u64 => tap.buf[(f % TAP_LEN as u64) as usize],
-                _ => 0.0,
-            };
-        }
+        self.shared.tap.lock().unwrap().read(heard, out);
         Some(rate)
     }
 
@@ -284,11 +351,18 @@ struct Dsp {
     rate: u32,
     eq_rev: u32,
     filters: Vec<[Biquad; 10]>,
+    active: Vec<usize>,
 }
 
 impl Dsp {
     fn new(rate: u32, channels: usize) -> Self {
-        Self { channels, rate, eq_rev: u32::MAX, filters: vec![[Biquad::default(); 10]; channels] }
+        Self {
+            channels,
+            rate,
+            active: Vec::with_capacity(10),
+            eq_rev: u32::MAX,
+            filters: vec![[Biquad::default(); 10]; channels],
+        }
     }
 
     fn reset(&mut self) {
@@ -305,23 +379,90 @@ impl Dsp {
                     f.set_peaking(self.rate as f32, EQ_FREQS[band], gain);
                 }
             }
+            self.active.clear();
+            self.active.extend((0..10).filter(|&i| self.filters[0][i].active));
         }
-        let any_eq = self.filters.first().is_some_and(|b| b.iter().any(|f| f.active));
-        let balance = f32::from_bits(shared.balance.load(Relaxed));
-        let gains = [(1.0 - balance).min(1.0), (1.0 + balance).min(1.0)];
-        for frame in frames.chunks_exact_mut(self.channels) {
-            for (c, s) in frame.iter_mut().enumerate() {
-                if any_eq {
-                    for f in self.filters[c].iter_mut().filter(|f| f.active) {
-                        *s = f.process(*s);
+        if let [left, right] = self.filters.as_mut_slice() {
+            let stereo = frames.as_chunks_mut::<2>().0;
+            let mut bands = self.active.as_slice();
+            if let Ok(all) = <[usize; 10]>::try_from(bands) {
+                stereo_cascade(left, right, all, stereo);
+            } else {
+                while let Some((chunk, rest)) = bands.split_first_chunk::<4>() {
+                    stereo_cascade(left, right, *chunk, stereo);
+                    bands = rest;
+                }
+                for &i in bands {
+                    let (mut l, mut r) = (left[i], right[i]);
+                    for [a, b] in &mut *stereo {
+                        *a = l.process(*a);
+                        *b = r.process(*b);
                     }
+                    (left[i], right[i]) = (l, r);
                 }
-                if self.channels == 2 {
-                    *s *= gains[c];
+            }
+            let balance = f32::from_bits(shared.balance.load(Relaxed));
+            if balance != 0.0 {
+                let gains = [(1.0 - balance).min(1.0), (1.0 + balance).min(1.0)];
+                for [a, b] in frames.as_chunks_mut::<2>().0 {
+                    *a *= gains[0];
+                    *b *= gains[1];
                 }
-                *s = s.clamp(-1.0, 1.0);
+            }
+        } else {
+            for &i in &self.active {
+                for (c, bank) in self.filters.iter_mut().enumerate() {
+                    let mut f = bank[i];
+                    for sample in frames.iter_mut().skip(c).step_by(self.channels) {
+                        *sample = f.process(*sample);
+                    }
+                    bank[i] = f;
+                }
             }
         }
+        // Floating-point codecs can exceed full scale even with flat EQ.
+        frames.iter_mut().for_each(|x| *x = x.clamp(-1.0, 1.0));
+    }
+}
+
+// Stagger sections by a frame so the CPU can run independent recurrences
+// in parallel without reassociating any filter arithmetic. Fill and drain
+// the pipeline inside each packet to preserve exact state on gain changes.
+fn stereo_cascade<const N: usize>(
+    left: &mut [Biquad; 10],
+    right: &mut [Biquad; 10],
+    bands: [usize; N],
+    frames: &mut [[f32; 2]],
+) {
+    let mut bank = bands.map(|i| [left[i], right[i]]);
+    let len = frames.len();
+    let mut delay = [[0.0; 2]; N];
+    for t in 0..frames.len() + N - 1 {
+        if t < len {
+            delay[0] = frames[t];
+        }
+        let mut step = |i: usize| {
+            let [x, y] = delay[i];
+            let out = [bank[i][0].process(x), bank[i][1].process(y)];
+            if i + 1 == N {
+                frames[t + 1 - N] = out;
+            } else {
+                delay[i + 1] = out;
+            }
+        };
+        if t >= N - 1 && t < len {
+            for i in (0..N).rev() {
+                step(i);
+            }
+        } else {
+            for i in ((t + 1).saturating_sub(len)..(t + 1).min(N)).rev() {
+                step(i);
+            }
+        }
+    }
+    for (i, [l, r]) in bands.into_iter().zip(bank) {
+        left[i] = l;
+        right[i] = r;
     }
 }
 
@@ -336,6 +477,57 @@ struct Stream {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
     track: u32,
+    pcm16: Option<SignalSpec>,
+}
+
+impl Stream {
+    fn decode(&mut self, packet: &Packet, samples: &mut Vec<f32>) -> Result<SignalSpec, SymError> {
+        // Ordinary PCM WAV is already interleaved. Skip deinterleaving to
+        // per-channel i16 planes just to interleave them again as floats.
+        if let Some(spec) = self.pcm16
+            && packet.buf().len().is_multiple_of(2 * spec.channels.count())
+            && packet.trim_start() == 0
+            && packet.trim_end() == 0
+        {
+            let data = packet.buf().as_chunks::<2>().0;
+            samples.resize(data.len(), 0.);
+            for (out, &bytes) in samples.iter_mut().zip(data) {
+                *out = i16::from_le_bytes(bytes).into_sample();
+            }
+            return Ok(spec);
+        }
+        let decoded = self.decoder.decode(packet)?;
+        let spec = *decoded.spec();
+        match decoded {
+            AudioBufferRef::U8(b) => interleave(&b, samples),
+            AudioBufferRef::U16(b) => interleave(&b, samples),
+            AudioBufferRef::U24(b) => interleave(&b, samples),
+            AudioBufferRef::U32(b) => interleave(&b, samples),
+            AudioBufferRef::S8(b) => interleave(&b, samples),
+            AudioBufferRef::S16(b) => interleave(&b, samples),
+            AudioBufferRef::S24(b) => interleave(&b, samples),
+            AudioBufferRef::S32(b) => interleave(&b, samples),
+            AudioBufferRef::F32(b) => interleave(&b, samples),
+            AudioBufferRef::F64(b) => interleave(&b, samples),
+        }
+        Ok(spec)
+    }
+}
+
+fn interleave<S: Sample + IntoSample<f32>>(buf: &AudioBuffer<S>, samples: &mut Vec<f32>) {
+    let channels = buf.spec().channels.count();
+    samples.resize(buf.frames() * channels, 0.);
+    if channels == 2 {
+        for (pair, (&l, &r)) in samples.as_chunks_mut::<2>().0.iter_mut().zip(buf.chan(0).iter().zip(buf.chan(1))) {
+            *pair = [l.into_sample(), r.into_sample()];
+        }
+    } else {
+        for c in 0..channels {
+            for (out, &x) in samples.iter_mut().skip(c).step_by(channels).zip(buf.chan(c)) {
+                *out = x.into_sample();
+            }
+        }
+    }
 }
 
 fn open_stream(path: &Path) -> Result<Stream, String> {
@@ -354,7 +546,18 @@ fn open_stream(path: &Path) -> Result<Stream, String> {
     let decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("unsupported codec: {e}"))?;
-    Ok(Stream { track: track.id, format, decoder })
+    let p = &track.codec_params;
+    let pcm16 = match (p.sample_rate, p.channels) {
+        (Some(rate), Some(channels))
+            if !channels.is_empty()
+                && p.codec == CODEC_TYPE_PCM_S16LE
+                && p.bits_per_coded_sample.or(p.bits_per_sample) == Some(16) =>
+        {
+            Some(SignalSpec::new(rate, channels))
+        }
+        _ => None,
+    };
+    Ok(Stream { track: track.id, format, decoder, pcm16 })
 }
 
 impl Job {
@@ -424,13 +627,7 @@ impl Job {
         let Ok(frames) = out.push_f32(pending) else { return 0 };
         let taken = frames * channels;
         if taken > 0 {
-            let mut tap = self.shared.tap.lock().unwrap();
-            for frame in pending[..taken].chunks_exact(channels) {
-                let mono = frame.iter().sum::<f32>() / channels as f32;
-                let at = (tap.written % TAP_LEN as u64) as usize;
-                tap.buf[at] = mono;
-                tap.written += 1;
-            }
+            self.shared.tap.lock().unwrap().write(&pending[..taken], channels);
         }
         taken
     }
@@ -445,7 +642,7 @@ impl Job {
         // Keep at most one decoded packet. This is a cursor into the conversion
         // buffer, so partial writes never copy or shift the unplayed tail.
         let mut offset = 0;
-        let mut samples: Option<SampleBuffer<f32>> = None;
+        let mut samples = Vec::new();
         // Frames still to drop after an accurate seek lands mid-packet.
         let mut skip_until: Option<u64> = None;
         // The newly opened stream starts at zero. Acknowledge its position
@@ -480,9 +677,7 @@ impl Job {
                         if let Some(d) = dsp.as_mut() {
                             d.reset();
                         }
-                        if let Some(buf) = &mut samples {
-                            buf.clear();
-                        }
+                        samples.clear();
                         offset = 0;
                         skip_until = Some(seeked.required_ts);
                         at_end = false;
@@ -496,14 +691,13 @@ impl Job {
                 }
             }
 
-            if let (Some((out, channels)), Some(buf)) = (&output, &samples) {
-                let data = buf.samples();
+            if let Some((out, channels)) = &output {
+                let data = &samples;
                 if offset < data.len() {
                     offset += self.push(out, &data[offset..], *channels);
                 }
                 if offset < data.len() || at_end {
-                    let idle = at_end || self.shared.paused.load(Relaxed);
-                    std::thread::sleep(Duration::from_millis(if idle { 60 } else { 15 }));
+                    self.worker.wait(&self.shared.paused, at_end);
                     continue;
                 }
             }
@@ -532,12 +726,11 @@ impl Job {
             if packet.track_id() != s.track {
                 continue;
             }
-            let decoded = match s.decoder.decode(&packet) {
+            let spec = match s.decode(&packet, &mut samples) {
                 Ok(d) => d,
                 Err(SymError::DecodeError(_)) => continue,
                 Err(e) => return self.fail(format!("decode error: {e}")),
             };
-            let spec = *decoded.spec();
             let channels = spec.channels.count();
             if channels == 0 {
                 continue;
@@ -545,18 +738,13 @@ impl Job {
             offset = 0;
             if let Some(until) = skip_until {
                 let ts = packet.ts();
-                if ts + decoded.frames() as u64 <= until {
+                if ts + (samples.len() / channels) as u64 <= until {
+                    samples.clear();
                     continue;
                 }
                 skip_until = None;
                 offset = until.saturating_sub(ts) as usize * channels;
             }
-            let buf = match samples.as_mut() {
-                Some(b) if b.capacity() >= decoded.capacity() * channels => b,
-                _ => samples.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
-            };
-            buf.copy_interleaved_ref(decoded);
-
             if output.as_ref().is_none_or(|(_, c)| *c != channels) || dsp.as_ref().is_none_or(|d| d.rate != spec.rate) {
                 let out = match self.output_for(spec.rate, channels as u16) {
                     Ok(o) => o,
@@ -570,7 +758,7 @@ impl Job {
                 output = Some((out, channels));
             }
             if let Some(d) = dsp.as_mut() {
-                d.process(&self.shared, &mut buf.samples_mut()[offset..]);
+                d.process(&self.shared, &mut samples[offset..]);
             }
         }
     }
@@ -580,6 +768,111 @@ impl Job {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn tap_matches_scalar_history_across_wrap_and_reset() {
+        let mut tap = Tap { buf: vec![0.; TAP_LEN], written: 0 };
+        for channels in [1, 2, 6] {
+            tap.written = 0;
+            let data: Vec<_> = (0..(TAP_LEN + 19) * channels).map(|i| i as f32).collect();
+            tap.write(&data, channels);
+            for heard in [0, 19, 47, TAP_LEN, TAP_LEN + 22] {
+                let mut out = [0.; 1024];
+                tap.read(heard as u64, &mut out);
+                let end = heard.min(TAP_LEN + 19);
+                for (i, sample) in out.iter().enumerate() {
+                    let n = (end + i).saturating_sub(out.len());
+                    let expected = if n <= 19 {
+                        0.
+                    } else {
+                        data[n * channels..(n + 1) * channels].iter().sum::<f32>() / channels as f32
+                    };
+                    assert_eq!(*sample, expected);
+                }
+            }
+            tap.written = 0;
+            let mut out = [1.; 32];
+            tap.read(50, &mut out);
+            assert_eq!(out, [0.; 32]);
+        }
+    }
+
+    #[test]
+    fn block_eq_matches_scalar_with_short_packets_and_live_gain_changes() {
+        let engine = Engine::new();
+        for channels in [1, 2, 6] {
+            let mut dsp = Dsp::new(44100, channels);
+            let mut banks = vec![[Biquad::default(); 10]; channels];
+            for n in [10, 9, 5, 2, 0, 10] {
+                let gains = std::array::from_fn(|i| if i < n { (i as f32 - 4.5) * 2. } else { 0. });
+                let balance = if n == 0 { 0. } else { -0.25 };
+                engine.set_eq(&gains);
+                engine.set_balance(balance);
+                for bank in &mut banks {
+                    for (i, filter) in bank.iter_mut().enumerate() {
+                        filter.set_peaking(44100., EQ_FREQS[i], gains[i]);
+                    }
+                }
+                for len in [0, 1, 3, 9, 10, 37, 1024] {
+                    let mut samples: Vec<_> = (0..len * channels).map(|i| (i as f32 * 0.07).sin() * 1.1).collect();
+                    let mut reference = samples.clone();
+                    for frame in reference.chunks_exact_mut(channels) {
+                        for (c, x) in frame.iter_mut().enumerate() {
+                            for f in banks[c].iter_mut().filter(|f| f.active) {
+                                *x = f.process(*x);
+                            }
+                            if channels == 2 && c == 1 {
+                                *x *= 1. + balance;
+                            }
+                            *x = x.clamp(-1., 1.);
+                        }
+                    }
+                    dsp.process(&engine.shared, &mut samples);
+                    assert_eq!(samples, reference);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "set HEADSPACE_TEST_MUSIC to a directory of test tracks"]
+    fn interleaved_pcm_matches_symphonia() {
+        use symphonia::core::audio::SampleBuffer;
+        let dir = std::env::var_os("HEADSPACE_TEST_MUSIC").unwrap();
+        let mut files = 0;
+        for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
+            if !crate::library::is_audio(entry.path()) {
+                continue;
+            }
+            let mut stream = open_stream(entry.path()).unwrap();
+            let mut reference = open_stream(entry.path()).unwrap();
+            let mut samples = Vec::new();
+            let mut count = 0;
+            while let Ok(packet) = stream.format.next_packet() {
+                if packet.track_id() != stream.track {
+                    continue;
+                }
+                let result = stream.decode(&packet, &mut samples);
+                let Ok(decoded) = reference.decoder.decode(&packet) else {
+                    assert!(result.is_err());
+                    continue;
+                };
+                assert_eq!(result.unwrap(), *decoded.spec());
+                let mut expected = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+                expected.copy_interleaved_ref(decoded);
+                assert!(
+                    samples.iter().map(|x| x.to_bits()).eq(expected.samples().iter().map(|x| x.to_bits())),
+                    "PCM mismatch in {:?} at {}",
+                    entry.path(),
+                    packet.ts()
+                );
+                count += samples.len();
+            }
+            assert!(count > 0);
+            files += 1;
+        }
+        assert!(files > 0);
+    }
 
     /// Plays real files through the default output at volume 0. Run with
     /// `HEADSPACE_TEST_MUSIC=<dir> cargo test -- --ignored`.

@@ -33,6 +33,7 @@ pub struct List {
     pub mode: Mode,
     pub search: String,
     pub rows: Vec<Row>,
+    pub revision: u64,
     pub scroll: usize,
     pub selected: Option<usize>,
 }
@@ -52,7 +53,7 @@ fn matches(t: &Track, needle: &str) -> bool {
 
 impl List {
     pub fn new() -> Self {
-        Self { mode: Mode::All, search: String::new(), rows: Vec::new(), scroll: 0, selected: None }
+        Self { revision: 0, mode: Mode::All, search: String::new(), rows: Vec::new(), scroll: 0, selected: None }
     }
 
     pub fn title(&self) -> String {
@@ -73,6 +74,7 @@ impl List {
     }
 
     pub fn rebuild(&mut self, library: &[Track], queue: &[usize]) {
+        self.revision += 1;
         let needle = self.search.to_lowercase();
         self.rows = match &self.mode {
             Mode::Queue => queue

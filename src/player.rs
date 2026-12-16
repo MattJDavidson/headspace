@@ -29,6 +29,7 @@ pub fn now() -> f64 {
 const FRAME: f64 = 1.0 / 30.0;
 const NOTICE_SECS: f64 = 4.0;
 
+#[derive(PartialEq, Clone)]
 pub struct Notice {
     pub title: String,
     pub detail: String,
@@ -38,6 +39,7 @@ pub struct Notice {
 
 pub struct State {
     pub skin: Skin,
+    pub painted: Option<crate::view::Painted>,
     pub cfg: Config,
     save_due: Option<f64>,
     pub engine: Engine,
@@ -82,6 +84,7 @@ impl State {
         engine.set_eq(&cfg.eq);
         let mut s = Self {
             skin,
+            painted: None,
             cfg,
             save_due: None,
             engine,

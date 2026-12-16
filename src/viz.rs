@@ -15,6 +15,11 @@ pub struct Viz {
     w: usize,
     h: usize,
     mask: Bitmap,
+    // The original black screen has one contiguous visible span per row.
+    spans: Vec<std::ops::Range<usize>>,
+    column: usize,
+    bars: Option<[(usize, usize); 32]>,
+    ramp: Vec<[u8; 4]>,
     /// Linear-ish RGB, 0..=1, kept between frames for trails and feedback.
     accum: Vec<[f32; 3]>,
     scratch: Vec<[f32; 3]>,
@@ -40,13 +45,41 @@ fn ramp(v: f32) -> [f32; 3] {
     lerp3(rgb(STOPS[i]), rgb(STOPS[i + 1]), v - i as f32)
 }
 
+fn pixel(c: [f32; 3]) -> [u8; 4] {
+    let [r, g, b] = c.map(|v| (v * 255.0) as u8);
+    [r, g, b, 255]
+}
+
 impl Viz {
     pub fn new(mask: Bitmap) -> Self {
         let (w, h) = (mask.w, mask.h);
-        let mut v =
-            Self { w, h, mask, accum: Vec::new(), scratch: Vec::new(), rgba: vec![0; w * h * 4], cover: None, t: 0.0 };
-        v.clear();
-        v
+        let spans = mask
+            .pixels
+            .chunks_exact(w * 4)
+            .map(|row| {
+                let pixels = row.as_chunks::<4>().0;
+                let start = pixels.iter().position(|p| p[3] != 0).unwrap();
+                let end = pixels.iter().rposition(|p| p[3] != 0).unwrap() + 1;
+                assert!(pixels[start..end].iter().all(|p| *p == [0, 0, 0, 255]));
+                start..end
+            })
+            .collect();
+        let ramp =
+            (0..h).map(|y| pixel(ramp(0.35 + 0.65 * (h - 6).saturating_sub(y) as f32 / (h - 20) as f32))).collect();
+        Self {
+            w,
+            h,
+            mask,
+            spans,
+            column: 0,
+            bars: None,
+            ramp,
+            accum: Vec::new(),
+            scratch: Vec::new(),
+            rgba: mask.pixels.to_vec(),
+            cover: None,
+            t: 0.0,
+        }
     }
 
     pub fn rgba(&self) -> &[u8] {
@@ -57,32 +90,41 @@ impl Viz {
     pub fn clear(&mut self) {
         self.accum = Vec::new();
         self.scratch = Vec::new();
-        for (out, mask) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(self.mask.pixels.as_chunks::<4>().0) {
-            out.copy_from_slice(&[0, 0, 0, mask[3]]);
-        }
+        self.bars = None;
+        self.column = 0;
+        self.rgba.copy_from_slice(self.mask.pixels);
     }
 
     pub fn render(&mut self, preset: usize, an: &Analyzer, dt: f32) {
         self.t += dt;
+        if preset != 0 {
+            self.bars = None;
+        }
         if preset != 3 {
             self.scratch = Vec::new();
         }
         if (1..ALBUM_ART).contains(&preset) {
             self.accum.resize(self.w * self.h, [0.0; 3]);
+            // Restore linear history only when leaving the spectrogram.
+            if preset != 2 && self.column != 0 {
+                for row in self.accum.chunks_exact_mut(self.w) {
+                    row.rotate_left(self.column);
+                }
+                self.column = 0;
+            }
         }
         match preset {
             0 => return self.bars(an),
             1 => self.scope(an),
-            2 => self.spectrogram(an),
+            2 => return self.spectrogram(an),
             3 => self.tunnel(an),
             ALBUM_ART => {
-                self.clear();
                 if let Some(cover) = &self.cover {
-                    for (out, src) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(cover.as_chunks::<4>().0) {
-                        if out[3] != 0 {
-                            out[..3].copy_from_slice(&src[..3]);
-                        }
-                    }
+                    self.column = 0;
+                    self.accum = Vec::new();
+                    self.rgba.copy_from_slice(cover);
+                } else {
+                    self.clear();
                 }
                 return;
             }
@@ -92,19 +134,41 @@ impl Viz {
     }
 
     pub fn set_cover(&mut self, cover: Option<Vec<u8>>) {
-        self.cover = cover;
-    }
-
-    fn set_pixel(&mut self, i: usize, c: [f32; 3]) {
-        let o = &mut self.rgba[i * 4..i * 4 + 4];
-        if o[3] != 0 {
-            o[..3].copy_from_slice(&c.map(|v| (v * 255.0) as u8));
-        }
+        self.cover = cover.map(|mut image| {
+            assert_eq!(image.len(), self.rgba.len());
+            for (out, mask) in image.as_chunks_mut::<4>().0.iter_mut().zip(self.mask.pixels.as_chunks::<4>().0) {
+                if mask[3] == 0 {
+                    *out = [0; 4];
+                } else {
+                    out[3] = 255;
+                }
+            }
+            image
+        });
     }
 
     fn finish(&mut self) {
-        for i in 0..self.accum.len() {
-            self.set_pixel(i, self.accum[i]);
+        #[cfg(not(target_arch = "aarch64"))]
+        let start = 0;
+        #[cfg(target_arch = "aarch64")]
+        let start = {
+            unsafe extern "C" {
+                fn hs_pack(src: *const [f32; 3], dst: *mut u8, groups: usize);
+            }
+            let groups = self.accum.len() / 8;
+            // Each group reads 8 RGB triples and writes 8 RGBA pixels.
+            assert_eq!(self.rgba.len(), self.accum.len() * 4);
+            unsafe {
+                hs_pack(self.accum.as_ptr(), self.rgba.as_mut_ptr(), groups);
+            }
+            groups * 8
+        };
+        for (out, &c) in self.rgba[start * 4..].as_chunks_mut::<4>().0.iter_mut().zip(&self.accum[start..]) {
+            *out = pixel(c);
+        }
+        for (row, span) in self.rgba.chunks_exact_mut(self.w * 4).zip(&self.spans) {
+            row[..span.start * 4].fill(0);
+            row[span.end * 4..].fill(0);
         }
     }
 
@@ -120,28 +184,37 @@ impl Viz {
     fn bars(&mut self, an: &Analyzer) {
         const N: usize = 32;
         let (w, h) = (self.w, self.h);
-        self.clear();
-        // The screen's rounded top corners hide its edges, so keep bars off them.
         let (top, bottom) = (14usize, h - 6);
         let span = (bottom - top) as f32;
-        for i in 0..N {
+        if self.bars.is_none() {
+            self.clear();
+            self.bars = Some([(bottom, 0); N]);
+        }
+        let pixels = self.rgba.as_chunks_mut::<4>().0;
+        for (i, state) in self.bars.as_mut().unwrap().iter_mut().enumerate() {
             let v = an.bins[i * 2].max(an.bins[i * 2 + 1]);
             let peak = an.peaks[i * 2].max(an.peaks[i * 2 + 1]);
-            let x0 = 8 + i * (w - 16) / N;
-            let x1 = 8 + (i + 1) * (w - 16) / N - 1;
-            let height = (v * span) as usize;
-            for y in (bottom - height)..bottom {
-                let c = ramp(0.35 + 0.65 * (bottom - y) as f32 / span);
-                for x in x0..x1 {
-                    self.set_pixel(y * w + x, c);
-                }
-            }
-            if peak < 0.03 {
+            let y = bottom - (v * span) as usize;
+            let py = if peak < 0.03 { 0 } else { bottom - (peak * span) as usize - 1 };
+            let (old, old_peak) = *state;
+            if (y, py) == *state {
                 continue;
             }
-            let py = bottom - ((peak * span) as usize).min(bottom - top);
-            for x in x0..x1 {
-                self.set_pixel(py.saturating_sub(1) * w + x, rgb(0xF6FFD0));
+            *state = (y, py);
+            let x0 = 8 + i * (w - 16) / N;
+            let x1 = 8 + (i + 1) * (w - 16) / N - 1;
+            // Only the rows between the old and new heights, plus the two
+            // peak markers, can have changed. All lie inside the mask.
+            let mut paint = |row: usize, color| pixels[row * w + x0..row * w + x1].fill(color);
+            let color = |row: usize| if row >= y { self.ramp[row] } else { [0, 0, 0, 255] };
+            for row in old.min(y)..old.max(y) {
+                paint(row, color(row));
+            }
+            if old_peak != 0 {
+                paint(old_peak, color(old_peak));
+            }
+            if py != 0 {
+                paint(py, [246, 255, 208, 255]);
             }
         }
     }
@@ -168,13 +241,24 @@ impl Viz {
 
     fn spectrogram(&mut self, an: &Analyzer) {
         let (w, h) = (self.w, self.h);
-        for y in 0..h {
-            self.accum.copy_within(y * w + 1..y * w + w, y * w);
+        // Scroll packed pixels only. Keep full precision in a ring for the
+        // hidden corners and for transitions into Scope or Tunnel.
+        let colors = an.bins.map(|v| ramp(v.powf(1.4)));
+        let pixels = self.rgba.as_chunks_mut::<4>().0;
+        pixels.copy_within(1.., 0);
+        for (y, span) in self.spans.iter().enumerate() {
+            let row = y * w;
+            self.accum[row + self.column] = colors[(h - 1 - y) * BINS / h];
+            if span.start != 0 {
+                pixels[row + span.start - 1] = [0; 4];
+            }
+            let src = (self.column + span.end) % w;
+            pixels[row + span.end - 1] = pixel(self.accum[row + src]);
+            if span.end != w {
+                pixels[row + w - 1] = [0; 4];
+            }
         }
-        for y in 0..h {
-            let bin = ((h - 1 - y) * BINS / h).min(BINS - 1);
-            self.accum[y * w + w - 1] = ramp(an.bins[bin].powf(1.4));
-        }
+        self.column = (self.column + 1) % w;
     }
 
     fn tunnel(&mut self, an: &Analyzer) {

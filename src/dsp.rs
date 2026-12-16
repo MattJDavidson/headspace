@@ -3,9 +3,7 @@
 use std::f32::consts::PI;
 
 /// Windows Media Player's ten graphic equalizer bands, in Hz.
-pub const EQ_FREQS: [f32; 10] = [
-    31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
-];
+pub const EQ_FREQS: [f32; 10] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
 /// One octave per band.
 const EQ_Q: f32 = 1.414;
 
@@ -58,7 +56,8 @@ impl Biquad {
 }
 
 /// In-place iterative radix-2 FFT. `re.len()` must be a power of two.
-pub fn fft(re: &mut [f32], im: &mut [f32]) {
+#[cfg(test)]
+fn fft(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     debug_assert!(n.is_power_of_two() && im.len() == n);
     let mut j = 0;
@@ -99,13 +98,15 @@ pub fn fft(re: &mut [f32], im: &mut [f32]) {
 
 pub const FFT_SIZE: usize = 1024;
 pub const BINS: usize = 64;
+// Dimensions of the stack buffers and radix-2 setup in accelerate.c.
+const _: () = assert!(FFT_SIZE == 1024 && BINS == 64);
 
 /// Turns the most recent samples into smoothed log-spaced levels in 0..=1.
 pub struct Analyzer {
     window: Vec<f32>,
     window_sum: f32,
-    re: Vec<f32>,
-    im: Vec<f32>,
+    rate: u32,
+    bands: [[u16; 2]; BINS],
     pub bins: [f32; BINS],
     pub peaks: [f32; BINS],
     /// The newest samples, oldest first.
@@ -116,14 +117,13 @@ pub struct Analyzer {
 
 impl Analyzer {
     pub fn new() -> Self {
-        let window: Vec<f32> = (0..FFT_SIZE)
-            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos())
-            .collect();
+        let window: Vec<f32> =
+            (0..FFT_SIZE).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos()).collect();
         Self {
             window_sum: window.iter().sum(),
             window,
-            re: vec![0.0; FFT_SIZE],
-            im: vec![0.0; FFT_SIZE],
+            rate: 0,
+            bands: [[0; 2]; BINS],
             bins: [0.0; BINS],
             peaks: [0.0; BINS],
             wave: vec![0.0; FFT_SIZE],
@@ -145,43 +145,50 @@ impl Analyzer {
     pub fn update(&mut self, samples: &[f32], rate: u32, dt: f32) {
         debug_assert_eq!(samples.len(), FFT_SIZE);
         self.wave.copy_from_slice(samples);
-        for i in 0..FFT_SIZE {
-            self.re[i] = samples[i] * self.window[i];
-            self.im[i] = 0.0;
-        }
-        fft(&mut self.re, &mut self.im);
-
-        let rate = rate.max(8000) as f32;
-        let hz_per_bin = rate / FFT_SIZE as f32;
-        let (lo, hi) = (40.0f32, (rate / 2.0).min(16000.0));
-        let scale = 2.0 / self.window_sum;
-        let mut levels = [0.0f32; BINS];
-        for (b, level) in levels.iter_mut().enumerate() {
-            let f0 = lo * (hi / lo).powf(b as f32 / BINS as f32);
-            let f1 = lo * (hi / lo).powf((b + 1) as f32 / BINS as f32);
-            let k0 = (f0 / hz_per_bin).floor() as usize;
-            let k1 = ((f1 / hz_per_bin).ceil() as usize).max(k0 + 1).min(FFT_SIZE / 2);
-            let mut mag = 0.0f32;
-            for k in k0..k1 {
-                mag = mag.max((self.re[k] * self.re[k] + self.im[k] * self.im[k]).sqrt());
+        let rate = rate.max(8000);
+        if self.rate != rate {
+            self.rate = rate;
+            let hz_per_bin = rate as f32 / FFT_SIZE as f32;
+            let (lo, hi) = (40.0f32, (rate as f32 / 2.0).min(16000.0));
+            let edge = |b: usize| lo * (hi / lo).powf(b as f32 / BINS as f32) / hz_per_bin;
+            for (b, band) in self.bands.iter_mut().enumerate() {
+                let start = edge(b).floor() as u16;
+                let end = (edge(b + 1).ceil() as u16).clamp(start + 1, FFT_SIZE as u16 / 2);
+                *band = [start, end];
             }
-            let db = 20.0 * (mag * scale).max(1e-9).log10();
+        }
+        let mut levels = [0.0f32; BINS];
+        unsafe extern "C" {
+            fn hs_spectrum(
+                samples: *const f32,
+                window: *const f32,
+                bands: *const [u16; 2],
+                scale: f32,
+                levels: *mut f32,
+            );
+        }
+        // Both slices are exactly FFT_SIZE long. The half-open band ranges
+        // are bounded above by FFT_SIZE/2, and no pointers are retained.
+        unsafe {
+            hs_spectrum(
+                samples.as_ptr(),
+                self.window.as_ptr(),
+                self.bands.as_ptr(),
+                1.0 / self.window_sum,
+                levels.as_mut_ptr(),
+            );
+        }
+        for (b, level) in levels.iter_mut().enumerate() {
+            let db = 20.0 * *level;
             // Treble carries less energy, so tilt it up to keep the display even.
             let tilt = 9.0 * b as f32 / BINS as f32;
             *level = ((db + tilt + 66.0) / 58.0).clamp(0.0, 1.0);
         }
         for b in 0..BINS {
             let (cur, new) = (self.bins[b], levels[b]);
-            self.bins[b] = if new > cur {
-                cur + (new - cur) * 0.7
-            } else {
-                (cur - dt * 1.4).max(new)
-            };
-            self.peaks[b] = if self.bins[b] >= self.peaks[b] {
-                self.bins[b]
-            } else {
-                (self.peaks[b] - dt * 0.35).max(0.0)
-            };
+            self.bins[b] = if new > cur { cur + (new - cur) * 0.7 } else { (cur - dt * 1.4).max(new) };
+            self.peaks[b] =
+                if self.bins[b] >= self.peaks[b] { self.bins[b] } else { (self.peaks[b] - dt * 0.35).max(0.0) };
         }
         let avg = |r: std::ops::Range<usize>| r.clone().map(|i| levels[i]).sum::<f32>() / r.len() as f32;
         self.bass = self.bass * 0.5 + avg(0..10) * 0.5;
@@ -225,10 +232,38 @@ mod tests {
     }
 
     #[test]
+    fn accelerated_bands_match_scalar_fft_when_rate_changes() {
+        let mut an = Analyzer::new();
+        for rate in [8000, 44100, 48000, 96000, 22050] {
+            an.bins.fill(0.);
+            let mut seed = 42u32;
+            let samples: Vec<_> = (0..FFT_SIZE)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    0.04 + 0.2 * (seed as i32 as f32 / i32::MAX as f32) + if i % 2 == 0 { 0.3 } else { -0.3 }
+                })
+                .collect();
+            an.update(&samples, rate, 1. / 30.);
+            let mut re: Vec<_> = samples.iter().zip(&an.window).map(|(x, w)| x * w).collect();
+            let mut im = vec![0.; FFT_SIZE];
+            fft(&mut re, &mut im);
+            let edge =
+                |b: usize| 40. * ((rate as f32 / 2.).min(16000.) / 40.).powf(b as f32 / 64.) / (rate as f32 / 1024.);
+            for b in 0..BINS {
+                let lo = edge(b).floor() as usize;
+                let hi = (edge(b + 1).ceil() as usize).clamp(lo + 1, FFT_SIZE / 2);
+                let mag = (lo..hi).map(|i| (re[i] * re[i] + im[i] * im[i]).sqrt()).fold(0f32, f32::max);
+                let db = 20. * (mag * 2. / an.window_sum).max(1e-9).log10();
+                let expected = ((db + 9. * b as f32 / 64. + 66.) / 58.).clamp(0., 1.) * 0.7;
+                assert!((an.bins[b] - expected).abs() < 0.0001, "{rate} Hz band {b}");
+            }
+        }
+    }
+
+    #[test]
     fn analyzer_puts_a_low_tone_in_low_bins() {
         let mut an = Analyzer::new();
-        let samples: Vec<f32> =
-            (0..FFT_SIZE).map(|i| 0.5 * (2.0 * PI * 100.0 * i as f32 / 44100.0).sin()).collect();
+        let samples: Vec<f32> = (0..FFT_SIZE).map(|i| 0.5 * (2.0 * PI * 100.0 * i as f32 / 44100.0).sin()).collect();
         an.update(&samples, 44100, 1.0 / 30.0);
         let loudest = an.bins.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
         assert!(loudest < 16, "loudest bin {loudest}");

@@ -54,8 +54,9 @@ extern void hs_menu(const char *), hs_drop(const char *const *, size_t);
 @property(nonatomic) NSMutableArray<CALayer *> *parts;
 @property(nonatomic) NSMutableArray<NSString *> *presets;
 @property(nonatomic) NSURL *directory;
-@property(nonatomic) NSTimer *timer;
+@property(nonatomic) dispatch_source_t timer;
 @property(nonatomic) NSTimer *throughTimer;
+@property(nonatomic) id localMotion, globalMotion;
 - (void)tick:(BOOL)repaint;
 - (NSMenuItem *)add:(NSString *)title to:(NSMenu *)menu id:(NSString *)identifier checked:(BOOL)checked;
 @end
@@ -99,7 +100,9 @@ void hs_present(uint32_t index, const uint8_t *bytes, size_t w, size_t h, float 
         slide.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
         [layer addAnimation:slide forKey:@"slide"];
     }
-    layer.frame = frame;
+    if (index != ScreenLayer || !layer.contents)
+        layer.frame = frame;
+    // Core Animation may retain pixels beyond the next Rust frame.
     CFDataRef data = fixed ? CFDataCreateWithBytesNoCopy(NULL, bytes, 4 * w * h, kCFAllocatorNull)
                            : CFDataCreate(NULL, bytes, 4 * w * h);
     CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
@@ -111,39 +114,61 @@ void hs_present(uint32_t index, const uint8_t *bytes, size_t w, size_t h, float 
     CFRelease(data);
 }
 
-void hs_text(uint8_t *bytes, size_t w, size_t h, const uint8_t *utf8, size_t len, float x, float y, float width,
-             float size, uint32_t color, float align, bool shadow) {
+void hs_text_end(CGContextRef context) {
+    CGContextRelease(context);
+}
+
+// The main thread draws a handful of fixed Verdana sizes. Keep the line
+// cache bounded even while scrolling through a very large music library.
+void hs_text(CGContextRef *context, uint8_t *bytes, size_t w, size_t h, const uint8_t *utf8, size_t len,
+             float x, float y, float width, float size, uint32_t color, float align, bool shadow) {
     if (!len)
         return;
-    CGContextRef c =
-        CGBitmapContextCreate(bytes, w, h, 8, 4 * w, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-    NSString *text = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
-    CTFontRef font = CTFontCreateWithName(CFSTR("Verdana"), size, NULL);
-    NSDictionary *attrs = @{
-        (__bridge id)kCTFontAttributeName : (__bridge id)font,
-        (__bridge id)kCTForegroundColorFromContextAttributeName : @YES
-    };
-    CTLineRef line = CTLineCreateWithAttributedString(
-        (__bridge CFAttributedStringRef)[[NSAttributedString alloc] initWithString:text attributes:attrs]);
-    if (CTLineGetTypographicBounds(line, NULL, NULL, NULL) > width) {
-        CTLineRef dots = CTLineCreateWithAttributedString(
-            (__bridge CFAttributedStringRef)[[NSAttributedString alloc] initWithString:@"…" attributes:attrs]);
-        CTLineRef shortLine = CTLineCreateTruncatedLine(line, width, kCTLineTruncationEnd, dots);
-        if (shortLine) {
-            CFRelease(line);
-            line = shortLine;
-        }
-        CFRelease(dots);
+    if (!*context)
+        *context = CGBitmapContextCreate(bytes, w, h, 8, 4 * w, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGContextRef c = *context;
+    static NSMutableDictionary *styles, *lines;
+    if (!styles) {
+        styles = [NSMutableDictionary new];
+        lines = [NSMutableDictionary new];
     }
+    NSDictionary *attrs = styles[@(size)];
+    if (!attrs) {
+        attrs = @{
+            (__bridge id)kCTFontAttributeName : CFBridgingRelease(CTFontCreateWithName(CFSTR("Verdana"), size, NULL)),
+            (__bridge id)kCTForegroundColorFromContextAttributeName : @YES
+        };
+        styles[@(size)] = attrs;
+    }
+    CTFontRef font = (__bridge CTFontRef)attrs[(__bridge id)kCTFontAttributeName];
+    NSString *text = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+    NSArray *key = @[text, @(size), @(width)];
+    CTLineRef line = (__bridge CTLineRef)lines[key];
+    if (!line) {
+        line = CTLineCreateWithAttributedString(
+            (__bridge CFAttributedStringRef)[[NSAttributedString alloc] initWithString:text attributes:attrs]);
+        if (CTLineGetTypographicBounds(line, NULL, NULL, NULL) > width) {
+            CTLineRef dots = CTLineCreateWithAttributedString(
+                (__bridge CFAttributedStringRef)[[NSAttributedString alloc] initWithString:@"…" attributes:attrs]);
+            CTLineRef shortLine = CTLineCreateTruncatedLine(line, width, kCTLineTruncationEnd, dots);
+            if (shortLine) {
+                CFRelease(line);
+                line = shortLine;
+            }
+            CFRelease(dots);
+        }
+        if (lines.count >= 128)
+            [lines removeAllObjects];
+        lines[key] = CFBridgingRelease(line);
+    }
+    CGContextSaveGState(c);
     CGContextSetRGBFillColor(c, ((color >> 16) & 255) / 255., ((color >> 8) & 255) / 255., (color & 255) / 255., 1);
     if (shadow)
         CGContextSetShadow(c, CGSizeMake(0, -1), 3);
     CGContextSetTextPosition(c, x + CTLineGetPenOffsetForFlush(line, align, width),
                              h - y - ceil(CTFontGetAscent(font)));
     CTLineDraw(line, c);
-    CFRelease(line);
-    CFRelease(font);
-    CGContextRelease(c);
+    CGContextRestoreGState(c);
 }
 
 // ImageIO can downsample while decoding, avoiding a full-size RGBA copy.
@@ -198,20 +223,21 @@ bool hs_thumbnail(const uint8_t *data, size_t len, uint8_t *out, size_t w, size_
 }
 
 - (void)tick:(BOOL)repaint {
-    [self.timer invalidate];
-    self.timer = nil;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     double delay = hs_tick(repaint);
     [CATransaction commit];
-    if (isfinite(delay)) {
-        self.timer = [NSTimer timerWithTimeInterval:MAX(0.001, delay)
-                                            repeats:NO
-                                              block:^(__unused NSTimer *timer) {
-                                                  [player tick:NO];
-                                              }];
-        [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
+    // One deadline, also while tracking menus. A strict timer avoids losing
+    // frames to background timer coalescing. No deadline parks the source.
+    if (!self.timer) {
+        self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT,
+                                            dispatch_get_main_queue());
+        dispatch_source_set_event_handler(self.timer, ^{ [player tick:NO]; });
+        dispatch_resume(self.timer);
     }
+    dispatch_time_t deadline = isfinite(delay) ? dispatch_time(DISPATCH_TIME_NOW, MAX(0.001, delay) * NSEC_PER_SEC)
+                                               : DISPATCH_TIME_FOREVER;
+    dispatch_source_set_timer(self.timer, deadline, DISPATCH_TIME_FOREVER, 0);
 }
 
 - (void)applyOptions {
@@ -235,8 +261,14 @@ bool hs_thumbnail(const uint8_t *data, size_t len, uint8_t *out, size_t w, size_
     return NSMakePoint(p.x, self.bounds.size.height - p.y);
 }
 
-// A transparent window still receives mouse events throughout its rectangle.
-// While ignoring events, poll until the pointer is back on the skin or outside.
+- (void)checkPointer {
+    NSPoint mouse = self.window.mouseLocationOutsideOfEventStream;
+    [self trackPoint:NSMakePoint(mouse.x, self.bounds.size.height - mouse.y)];
+}
+
+// Ignoring mouse events removes this window from normal tracking. Observe
+// motion over our own and other applications only while over a hole. Keep a
+// slow fallback for stationary pointers, e.g. when a drawer slides underneath.
 - (void)trackPoint:(NSPoint)p {
     bool changed = false;
     bool hit = hs_hover(p.x, p.y, &changed);
@@ -246,14 +278,26 @@ bool hs_thumbnail(const uint8_t *data, size_t len, uint8_t *out, size_t w, size_
         [self.throughTimer invalidate];
         self.throughTimer = nil;
         if (through) {
-            self.throughTimer = [NSTimer
-                scheduledTimerWithTimeInterval:1. / 60
-                                       repeats:YES
-                                         block:^(__unused NSTimer *timer) {
-                                             NSPoint mouse = player.window.mouseLocationOutsideOfEventStream;
-                                             [player trackPoint:NSMakePoint(mouse.x,
-                                                                            player.bounds.size.height - mouse.y)];
-                                         }];
+            NSEventMask motion = NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged |
+                                 NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged;
+            self.localMotion = [NSEvent addLocalMonitorForEventsMatchingMask:motion
+                                                                    handler:^NSEvent *(NSEvent *event) {
+                [player checkPointer];
+                return event;
+            }];
+            self.globalMotion = [NSEvent addGlobalMonitorForEventsMatchingMask:motion
+                                                                      handler:^(__unused NSEvent *event) {
+                [player checkPointer];
+            }];
+            double interval = self.localMotion && self.globalMotion ? 0.25 : 1. / 60;
+            self.throughTimer = [NSTimer scheduledTimerWithTimeInterval:interval repeats:YES
+                                                                  block:^(__unused NSTimer *timer) {
+                [player checkPointer];
+            }];
+        } else {
+            if (self.localMotion) [NSEvent removeMonitor:self.localMotion];
+            if (self.globalMotion) [NSEvent removeMonitor:self.globalMotion];
+            self.localMotion = self.globalMotion = nil;
         }
     }
     if (changed)

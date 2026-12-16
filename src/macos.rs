@@ -104,7 +104,7 @@ extern "C" fn hs_tick(repaint: bool) -> f64 {
         let mut next = f64::INFINITY;
         let changed = s.poll(clock, &mut |deadline| next = next.min(deadline));
         view::draw(s, changed || repaint);
-        next - clock
+        next - crate::player::now()
     })
 }
 

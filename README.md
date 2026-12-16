@@ -28,3 +28,5 @@ HEADSPACE_TEST_BOOK=/path/to/book.m4b cargo test --release --locked chapter_seek
 ```
 
 The ignored tests play through the default output at zero volume. Use non-silent files several seconds long and an M4B with at least three chapters. See [the tech stack](docs/tech-stack.md) for the rendering design and memory measurement.
+
+See [runtime measurements](docs/runtime-speed.md) for release benchmarks, fixture generation and fidelity checks.

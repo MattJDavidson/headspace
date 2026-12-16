@@ -26,15 +26,19 @@ pub fn load(track: &Track, wake: Option<Waker>) -> Option<Receiver<Vec<Chapter>>
 }
 
 fn read(path: &Path, length: f64) -> Vec<Chapter> {
-    // QuickTime text tracks can hold more than the Nero chpl limit of 255
-    // chapters. Read independently so a broken track still allows the list.
-    for track in [true, false] {
-        let config = ReadConfig { read_chapter_track: track, read_chapter_list: !track, ..ReadConfig::NONE };
+    // Prefer QuickTime (no 255-entry limit). Only retry independently if
+    // malformed data in one representation prevents reading the other.
+    for (track, list) in [(true, true), (true, false), (false, true)] {
+        let config = ReadConfig { read_chapter_track: track, read_chapter_list: list, ..ReadConfig::NONE };
         if let Ok(mut tag) = Tag::read_with_path(path, &config) {
-            let mut chapters = tag.take_chapters();
-            normalize(&mut chapters, length);
-            if !chapters.is_empty() {
-                return chapters;
+            for mut chapters in [tag.take_chapter_track(), tag.take_chapter_list()] {
+                normalize(&mut chapters, length);
+                if !chapters.is_empty() {
+                    return chapters;
+                }
+            }
+            if list {
+                break;
             }
         }
     }

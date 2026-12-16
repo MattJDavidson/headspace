@@ -23,7 +23,9 @@ enum Layer {
 
 unsafe extern "C" {
     fn hs_present(layer: Layer, bytes: *const u8, w: usize, h: usize, x: f32, y: f32);
+    fn hs_text_end(context: *mut std::ffi::c_void);
     fn hs_text(
+        context: &mut *mut std::ffi::c_void,
         bytes: *mut u8,
         w: usize,
         h: usize,
@@ -40,15 +42,25 @@ unsafe extern "C" {
 }
 
 struct Canvas {
+    context: *mut std::ffi::c_void,
     pixels: Vec<u8>,
     w: usize,
     h: usize,
     shadow: bool,
 }
 
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        if !self.context.is_null() {
+            // The backing Vec remains live and never changes capacity.
+            unsafe { hs_text_end(self.context) }
+        }
+    }
+}
+
 impl Canvas {
     fn new(w: usize, h: usize) -> Self {
-        Self { pixels: vec![0; w * h * 4], w, h, shadow: false }
+        Self { context: std::ptr::null_mut(), pixels: vec![0; w * h * 4], w, h, shadow: false }
     }
 
     fn present(&self, layer: Layer, x: f32, y: f32) {
@@ -71,13 +83,19 @@ impl Canvas {
 
     fn tile(&mut self, b: Bitmap, x: f32, y: f32, w: usize, h: usize) {
         let (x, y) = (x.round() as usize, y.round() as usize);
-        for dy in 0..h.min(self.h.saturating_sub(y)) {
-            let start = ((y + dy) * self.w + x) * 4;
-            for dx in 0..w.min(self.w.saturating_sub(x)) {
-                let i = ((dy % b.h) * b.w + dx % b.w) * 4;
-                if b.pixels[i + 3] != 0 {
-                    let at = start + dx * 4;
-                    self.pixels[at..at + 4].copy_from_slice(&b.pixels[i..i + 4]);
+        let width = w.min(self.w.saturating_sub(x));
+        if width == 0 {
+            return;
+        }
+        let source = b.pixels.as_chunks::<4>().0;
+        for (dy, row) in self.pixels.as_chunks_mut::<4>().0.chunks_exact_mut(self.w).skip(y).take(h).enumerate() {
+            let start = (dy % b.h) * b.w;
+            let src = &source[start..start + b.w];
+            for tile in row[x..x + width].chunks_mut(b.w) {
+                for (out, pixel) in tile.iter_mut().zip(src) {
+                    if pixel[3] != 0 {
+                        *out = *pixel;
+                    }
                 }
             }
         }
@@ -87,6 +105,7 @@ impl Canvas {
         // Core Text draws synchronously into our tightly packed RGBA buffer.
         unsafe {
             hs_text(
+                &mut self.context,
                 self.pixels.as_mut_ptr(),
                 self.w,
                 self.h,
@@ -140,6 +159,82 @@ fn state_of(s: &State, hit: Hit) -> Option<usize> {
 
 const NOTICE_H: usize = 36;
 
+// Cache the inputs to each independently composited layer. AppKit keeps
+// the finished image, so we don't need to retain a second set of canvases.
+type ButtonStates<const N: usize> = [Option<usize>; N];
+
+#[derive(PartialEq)]
+struct PlaylistInputs {
+    visible: bool,
+    open: bool,
+    revision: u64,
+    scroll: usize,
+    selection: Option<usize>,
+    current: Option<usize>,
+    progress: Option<usize>,
+    handles: ButtonStates<2>,
+    hover: Option<Hit>,
+}
+
+#[derive(PartialEq)]
+struct EqInputs {
+    visible: bool,
+    open: bool,
+    bands: [f32; 10],
+    volume: f32,
+    balance: f32,
+    handles: ButtonStates<2>,
+    reset_hover: bool,
+}
+
+pub struct Painted {
+    eq: EqInputs,
+    playlist: PlaylistInputs,
+    transport: (Status, bool, ButtonStates<8>),
+    buttons: ButtonStates<3>,
+    chooser: (usize, bool, ButtonStates<3>),
+    seek: (Option<f32>, Option<usize>),
+    notice: Option<crate::player::Notice>,
+}
+
+impl Painted {
+    fn snapshot(s: &State) -> Self {
+        use Hit::*;
+        let state = |hit| state_of(s, hit);
+        Self {
+            eq: EqInputs {
+                visible: s.show_eq(),
+                open: s.cfg.eq_open,
+                bands: s.cfg.eq,
+                volume: s.cfg.volume,
+                balance: s.cfg.balance,
+                handles: [EqHandle, EqClose].map(state),
+                reset_hover: s.hover == Some(EqReset),
+            },
+            playlist: PlaylistInputs {
+                visible: s.show_playlist(),
+                open: s.cfg.pl_open,
+                revision: s.list.revision,
+                scroll: s.list.scroll,
+                selection: s.list.selected,
+                current: s.current_index(),
+                progress: s.scanning,
+                handles: [PlHandle, PlClose].map(state),
+                hover: s.hover.filter(|h| matches!(h, ListHeader | Row(_))),
+            },
+            transport: (
+                s.engine.status,
+                s.library.is_empty() && s.queue.is_empty(),
+                [Minimize, Close, Prev, Play, Stop, Next, Vis, Pause].map(state),
+            ),
+            buttons: [EqButton, PlButton, Theme].map(state),
+            chooser: (s.cfg.viz, s.vis_open, [VizPrev, VizNext, VizClose].map(state)),
+            seek: (seek_offset(s), state(Seek)),
+            notice: s.notice.clone(),
+        }
+    }
+}
+
 pub fn draw(s: &mut State, changed: bool) {
     let skin = &s.skin;
     if s.screen_dirty {
@@ -149,33 +244,60 @@ pub fn draw(s: &mut State, changed: bool) {
         unsafe { hs_present(Layer::Screen, pixels.as_ptr(), b.w, b.h, l::HEAD_X + l::SCREEN.0, l::SCREEN.1) }
         s.screen_dirty = false;
     }
-    if s.seek_dirty || changed {
+    if !changed {
+        if s.seek_dirty {
+            seek(s).present(Layer::Seek, l::HEAD_X + l::SEEK.0, l::SEEK.1);
+            s.seek_dirty = false;
+        }
+        return;
+    }
+    let next = Painted::snapshot(s);
+    let prev = s.painted.as_ref();
+    if s.seek_dirty || prev.is_none_or(|p| p.seek != next.seek) {
         seek(s).present(Layer::Seek, l::HEAD_X + l::SEEK.0, l::SEEK.1);
         s.seek_dirty = false;
     }
-    if !changed {
-        return;
-    }
     let g = s.geo();
-    // A fully closed drawer is covered by the head except for the ear.
-    // Keep the full panel during its closing animation.
-    let show_eq = s.show_eq();
-    let show_pl = s.show_playlist();
-    eq(s, show_eq).present(Layer::Eq, g.eq_x(), l::EAR_Y);
-    let ear = if show_pl { l::PL_EAR } else { 0.0 };
-    playlist(s, show_pl).present(Layer::Playlist, g.pl_x() + l::PL_EAR - ear, l::EAR_Y);
-    // The head is the largest bitmap and never changes. Its read-only pixels
-    // live for the process lifetime, so the layer can reference them directly.
-    unsafe { hs_present(Layer::Head, skin.head.pixels.as_ptr(), skin.head.w, skin.head.h, l::HEAD_X, 0.0) }
-    controls(s);
+    if prev.is_none_or(|p| p.eq != next.eq) {
+        eq(s, s.show_eq()).present(Layer::Eq, g.eq_x(), l::EAR_Y);
+    }
+    if prev.is_none_or(|p| p.playlist != next.playlist) {
+        let show = s.show_playlist();
+        let ear = if show { l::PL_EAR } else { 0.0 };
+        playlist(s, show).present(Layer::Playlist, g.pl_x() + l::PL_EAR - ear, l::EAR_Y);
+    }
+    if prev.is_none() {
+        // The immutable head pixels live for the process lifetime.
+        unsafe { hs_present(Layer::Head, skin.head.pixels.as_ptr(), skin.head.w, skin.head.h, l::HEAD_X, 0.0) }
+    }
+    if prev.is_none_or(|p| p.transport != next.transport) {
+        transport(s);
+    }
+    if prev.is_none_or(|p| p.buttons != next.buttons) {
+        buttons(s);
+    }
+    if prev.is_none_or(|p| p.chooser != next.chooser) {
+        chooser(s);
+    }
+    if prev.is_none_or(|p| p.notice != next.notice) {
+        notice(s);
+    }
+    s.painted = Some(next);
+}
 
+fn chooser(s: &State) {
+    let skin = &s.skin;
     let mut drop = Canvas::new(skin.viz_drop.w, skin.viz_drop.h);
     drop.bitmap(skin.viz_drop, 0.0, 0.0);
     drop.button(s, &skin.viz_prev, Hit::VizPrev, (9.0, 3.0));
     drop.button(s, &skin.viz_next, Hit::VizNext, (135.0, 3.0));
     drop.button(s, &skin.viz_close, Hit::VizClose, (157.0, 8.0));
     drop.label(viz::PRESETS[s.cfg.viz.min(viz::PRESETS.len() - 1)], (30.0, 6.0), 105.0, 9.0, 0x0B2A00, 0.5);
-    drop.present(Layer::Chooser, l::HEAD_X + l::VIS_X, g.vis_y());
+    drop.present(Layer::Chooser, l::HEAD_X + l::VIS_X, s.geo().vis_y());
+}
+
+fn notice(s: &State) {
+    let skin = &s.skin;
 
     if let Some(n) = &s.notice {
         let mut notice = Canvas::new(skin.screen.w, NOTICE_H);
@@ -189,7 +311,7 @@ pub fn draw(s: &mut State, changed: bool) {
     }
 }
 
-fn controls(s: &State) {
+fn transport(s: &State) {
     let b = &s.skin;
     let mut c = Canvas::new(b.head.w, 56);
     let status = s.engine.status;
@@ -207,6 +329,10 @@ fn controls(s: &State) {
         c.button(s, &b.pause, Hit::Pause, l::PAUSE);
     }
     c.present(Layer::Transport, l::HEAD_X, 0.0);
+}
+
+fn buttons(s: &State) {
+    let b = &s.skin;
     let top = l::EQ_BUTTON.1;
     let local = |(x, y)| (x, y - top);
     let mut c = Canvas::new(b.head.w, 50);
@@ -216,15 +342,21 @@ fn controls(s: &State) {
     c.present(Layer::Buttons, l::HEAD_X, top);
 }
 
+fn seek_offset(s: &State) -> Option<f32> {
+    s.current?;
+    let b = &s.skin;
+    let t = s.seek_preview.unwrap_or_else(|| s.progress());
+    Some(l::thumb_at(b.seek_back.w as f32, b.seek_thumb.normal.w as f32, l::SEEK_BORDER, t))
+}
+
 fn seek(s: &State) -> Canvas {
     let b = &s.skin;
     let mut c = Canvas::new(b.seek_back.w, b.seek_back.h);
     let (x, y) = (0.0, 0.0);
     c.bitmap(b.seek_back, x, y);
-    if s.current.is_some() {
+    if let Some(offset) = seek_offset(s) {
         let thumb = b.seek_thumb.normal.w as f32;
-        let t = s.seek_preview.unwrap_or_else(|| s.progress());
-        let offset = l::thumb_at(b.seek_back.w as f32, thumb, l::SEEK_BORDER, t);
+
         c.tile(b.seek_fore, x, y, (offset + thumb / 2.0).round() as usize, b.seek_fore.h);
         c.button(s, &b.seek_thumb, Hit::Seek, (x + offset, y));
     }
