@@ -1,0 +1,21 @@
+[package]
+name = "headspace"
+version = "0.1.0"
+edition = "2024"
+description = "A local music player wearing the 2000 Headspace skin"
+
+[dependencies]
+# Pin a dev revision: rune's dev branch is never rewritten.
+rune = { git = "https://github.com/anomalyco/rune", rev = "828f1b3d7c8ae4f33722b81c3d728e4c607163fa" }
+symphonia = { version = "0.5.5", default-features = false, features = ["all"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png"] }
+lofty = "0.26.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+walkdir = "3.1.1"
+souvlaki = "0.9.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

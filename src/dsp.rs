@@ -1,0 +1,237 @@
+//! Equalizer filters and the spectrum analysis behind the visualizations.
+
+use std::f32::consts::PI;
+
+/// Windows Media Player's ten graphic equalizer bands, in Hz.
+pub const EQ_FREQS: [f32; 10] = [
+    31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+/// One octave per band.
+const EQ_Q: f32 = 1.414;
+
+/// RBJ peaking biquad in transposed direct form II.
+#[derive(Clone, Copy, Default)]
+pub struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+    pub active: bool,
+}
+
+impl Biquad {
+    /// Sets peaking coefficients, keeping the filter state so gain changes
+    /// during playback do not click.
+    pub fn set_peaking(&mut self, rate: f32, freq: f32, gain_db: f32) {
+        self.active = gain_db.abs() > 0.05 && freq < rate * 0.45;
+        if !self.active {
+            self.reset();
+            return;
+        }
+        let a = 10f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq / rate;
+        let alpha = w0.sin() / (2.0 * EQ_Q);
+        let cos = w0.cos();
+        let a0 = 1.0 + alpha / a;
+        self.b0 = (1.0 + alpha * a) / a0;
+        self.b1 = -2.0 * cos / a0;
+        self.b2 = (1.0 - alpha * a) / a0;
+        self.a1 = -2.0 * cos / a0;
+        self.a2 = (1.0 - alpha / a) / a0;
+    }
+
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// In-place iterative radix-2 FFT. `re.len()` must be a power of two.
+pub fn fft(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let ang = -2.0 * PI / len as f32;
+        let (wr, wi) = (ang.cos(), ang.sin());
+        for start in (0..n).step_by(len) {
+            let (mut cr, mut ci) = (1.0f32, 0.0f32);
+            for k in 0..len / 2 {
+                let (a, b) = (start + k, start + k + len / 2);
+                let tr = re[b] * cr - im[b] * ci;
+                let ti = re[b] * ci + im[b] * cr;
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+                let next = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = next;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+pub const FFT_SIZE: usize = 1024;
+pub const BINS: usize = 64;
+
+/// Turns the most recent samples into smoothed log-spaced levels in 0..=1.
+pub struct Analyzer {
+    window: Vec<f32>,
+    window_sum: f32,
+    re: Vec<f32>,
+    im: Vec<f32>,
+    pub bins: [f32; BINS],
+    pub peaks: [f32; BINS],
+    /// The newest samples, oldest first.
+    pub wave: Vec<f32>,
+    pub bass: f32,
+    pub treble: f32,
+}
+
+impl Analyzer {
+    pub fn new() -> Self {
+        let window: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos())
+            .collect();
+        Self {
+            window_sum: window.iter().sum(),
+            window,
+            re: vec![0.0; FFT_SIZE],
+            im: vec![0.0; FFT_SIZE],
+            bins: [0.0; BINS],
+            peaks: [0.0; BINS],
+            wave: vec![0.0; FFT_SIZE],
+            bass: 0.0,
+            treble: 0.0,
+        }
+    }
+
+    /// Lets every level fall towards silence.
+    pub fn decay(&mut self, dt: f32) {
+        for v in self.bins.iter_mut().chain(self.peaks.iter_mut()) {
+            *v = (*v - dt * 1.5).max(0.0);
+        }
+        self.wave.iter_mut().for_each(|s| *s *= 0.5);
+        self.bass *= 0.8;
+        self.treble *= 0.8;
+    }
+
+    pub fn update(&mut self, samples: &[f32], rate: u32, dt: f32) {
+        debug_assert_eq!(samples.len(), FFT_SIZE);
+        self.wave.copy_from_slice(samples);
+        for i in 0..FFT_SIZE {
+            self.re[i] = samples[i] * self.window[i];
+            self.im[i] = 0.0;
+        }
+        fft(&mut self.re, &mut self.im);
+
+        let rate = rate.max(8000) as f32;
+        let hz_per_bin = rate / FFT_SIZE as f32;
+        let (lo, hi) = (40.0f32, (rate / 2.0).min(16000.0));
+        let scale = 2.0 / self.window_sum;
+        let mut levels = [0.0f32; BINS];
+        for (b, level) in levels.iter_mut().enumerate() {
+            let f0 = lo * (hi / lo).powf(b as f32 / BINS as f32);
+            let f1 = lo * (hi / lo).powf((b + 1) as f32 / BINS as f32);
+            let k0 = (f0 / hz_per_bin).floor() as usize;
+            let k1 = ((f1 / hz_per_bin).ceil() as usize).max(k0 + 1).min(FFT_SIZE / 2);
+            let mut mag = 0.0f32;
+            for k in k0..k1 {
+                mag = mag.max((self.re[k] * self.re[k] + self.im[k] * self.im[k]).sqrt());
+            }
+            let db = 20.0 * (mag * scale).max(1e-9).log10();
+            // Treble carries less energy, so tilt it up to keep the display even.
+            let tilt = 9.0 * b as f32 / BINS as f32;
+            *level = ((db + tilt + 66.0) / 58.0).clamp(0.0, 1.0);
+        }
+        for b in 0..BINS {
+            let (cur, new) = (self.bins[b], levels[b]);
+            self.bins[b] = if new > cur {
+                cur + (new - cur) * 0.7
+            } else {
+                (cur - dt * 1.4).max(new)
+            };
+            self.peaks[b] = if self.bins[b] >= self.peaks[b] {
+                self.bins[b]
+            } else {
+                (self.peaks[b] - dt * 0.35).max(0.0)
+            };
+        }
+        let avg = |r: std::ops::Range<usize>| r.clone().map(|i| levels[i]).sum::<f32>() / r.len() as f32;
+        self.bass = self.bass * 0.5 + avg(0..10) * 0.5;
+        self.treble = self.treble * 0.5 + avg(40..BINS) * 0.5;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fft_finds_a_pure_tone() {
+        let mut re: Vec<f32> = (0..64).map(|i| (2.0 * PI * 5.0 * i as f32 / 64.0).sin()).collect();
+        let mut im = vec![0.0; 64];
+        fft(&mut re, &mut im);
+        let mags: Vec<f32> = re.iter().zip(&im).map(|(r, i)| (r * r + i * i).sqrt()).collect();
+        let peak = mags[..32].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert_eq!(peak, 5);
+        assert!((mags[5] - 32.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn flat_eq_passes_signal_unchanged_and_boost_raises_its_band() {
+        let mut flat = Biquad::default();
+        flat.set_peaking(44100.0, 1000.0, 0.0);
+        assert!(!flat.active);
+
+        let mut boost = Biquad::default();
+        boost.set_peaking(44100.0, 1000.0, 12.0);
+        let mut peak = 0.0f32;
+        for i in 0..44100 {
+            let x = (2.0 * PI * 1000.0 * i as f32 / 44100.0).sin();
+            let y = boost.process(x);
+            if i > 4410 {
+                peak = peak.max(y.abs());
+            }
+        }
+        // +12 dB is roughly 3.98x amplitude.
+        assert!((peak - 3.98).abs() < 0.1, "peak {peak}");
+    }
+
+    #[test]
+    fn analyzer_puts_a_low_tone_in_low_bins() {
+        let mut an = Analyzer::new();
+        let samples: Vec<f32> =
+            (0..FFT_SIZE).map(|i| 0.5 * (2.0 * PI * 100.0 * i as f32 / 44100.0).sin()).collect();
+        an.update(&samples, 44100, 1.0 / 30.0);
+        let loudest = an.bins.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert!(loudest < 16, "loudest bin {loudest}");
+        assert!(an.bass > an.treble);
+    }
+}
