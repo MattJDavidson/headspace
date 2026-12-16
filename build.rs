@@ -3,7 +3,9 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=src/window.m");
     cc::Build::new().file("src/window.m").flag("-fobjc-arc").compile("window");
-    for framework in ["AppKit", "QuartzCore", "CoreGraphics", "CoreText", "ImageIO"] {
+    println!("cargo:rerun-if-changed=src/output.c");
+    cc::Build::new().file("src/output.c").compile("output");
+    for framework in ["AppKit", "QuartzCore", "CoreGraphics", "CoreText", "ImageIO", "AudioToolbox"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 

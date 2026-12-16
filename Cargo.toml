@@ -7,10 +7,9 @@ description = "A local music player wearing the 2000 Headspace skin"
 [dependencies]
 # Pin a dev revision: rune's dev branch is never rewritten.
 rune-core = { git = "https://github.com/anomalyco/rune", rev = "828f1b3d7c8ae4f33722b81c3d728e4c607163fa", default-features = false }
-rune-media = { git = "https://github.com/anomalyco/rune", rev = "828f1b3d7c8ae4f33722b81c3d728e4c607163fa", default-features = false }
 symphonia = { version = "0.5.5", default-features = false, features = ["all"] }
 lofty = "0.26.0"
-serde = { version = "1.0.230", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 walkdir = "3.1.1"
 souvlaki = "0.9.3"

@@ -1,14 +1,12 @@
-//! Playback. A worker thread streams each file through symphonia, applies the
-//! equalizer and balance, and pushes PCM into Rune's `AudioOutput`, which follows
-//! default-device changes and reports what has actually been heard. Samples are
-//! copied for the visualizations in step with what reaches the speakers.
+//! Symphonia decodes one packet at a time. The decoder applies EQ and balance
+//! before queuing PCM in the default Core Audio output unit's ring.
 
-use crate::dsp::{Biquad, EQ_FREQS};
+use crate::dsp::{Biquad, EQ_FREQS, FFT_SIZE};
 use rune_core::Waker;
-use rune_media::{AudioEvent, AudioOutput, AudioOutputSpec, SampleFormat};
+use std::ffi::c_void;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
@@ -20,11 +18,18 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-/// Mono samples kept for the visualizations: enough to cover the output buffer
-/// at 96 kHz plus one analysis window.
-const TAP_LEN: usize = 1 << 14;
-/// Audio queued ahead of the speakers. Equalizer changes are heard after this.
-const BUFFER: Duration = Duration::from_millis(120);
+type Handle = *mut c_void;
+
+unsafe extern "C" {
+    fn hs_output(rate: u32, channels: u32, history: u32) -> Handle;
+    fn hs_close(out: Handle);
+    fn hs_flush(out: Handle) -> i32;
+    fn hs_play(out: Handle, playing: bool) -> i32;
+    fn hs_volume(out: Handle, volume: f32);
+    fn hs_heard(out: Handle) -> u64;
+    fn hs_samples(out: Handle, mono: *mut f32, count: usize);
+    fn hs_push(out: Handle, samples: *const f32, frames: u32) -> u32;
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -40,29 +45,44 @@ pub enum Event {
 }
 
 struct Output {
-    audio: AudioOutput,
+    handle: Handle,
     rate: u32,
-    channels: u16,
-}
-
-struct Tap {
-    buf: Vec<f32>,
-    /// Frames accepted by the output since its clock last reset.
+    channels: usize,
+    base: f64,
     written: u64,
 }
 
-pub struct Shared {
+// The callback only sees the stable C allocation. Shared.output serializes
+// the producer, history reads and all control operations, including disposal.
+unsafe impl Send for Output {}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        unsafe { hs_close(self.handle) }
+    }
+}
+
+impl Output {
+    fn heard(&self) -> u64 {
+        unsafe { hs_heard(self.handle) }
+    }
+
+    fn push(&mut self, pending: &[f32]) -> usize {
+        let frames = (pending.len() / self.channels).min(u32::MAX as usize);
+        // The ring copies at most this many complete frames synchronously.
+        let taken = unsafe { hs_push(self.handle, pending.as_ptr(), frames as u32) };
+        self.written += u64::from(taken);
+        taken as usize * self.channels
+    }
+}
+
+struct Shared {
     eq: [AtomicU32; 10],
     eq_rev: AtomicU32,
     balance: AtomicU32,
     output: Mutex<Option<Output>>,
     paused: AtomicBool,
-    tap: Mutex<Tap>,
-    /// Seconds into the track at which the output's clock last reset.
-    base: Mutex<f64>,
-    /// The generation whose worker reached the end of its file.
-    eof_generation: AtomicU64,
-    error: Mutex<Option<(u64, String)>>,
+    volume: AtomicU32,
     waker: Mutex<Option<Waker>>,
 }
 
@@ -80,6 +100,7 @@ struct Worker {
     // Keep the latest destination visible to the UI until the decoder has
     // reset the output clock. Rapid skips can replace a seek still in flight.
     seek: Mutex<Option<f64>>,
+    event: Mutex<Option<Event>>,
 }
 
 pub struct Engine {
@@ -87,7 +108,6 @@ pub struct Engine {
     worker: Option<Arc<Worker>>,
     generation: u64,
     pub status: Status,
-    volume: f32,
 }
 
 impl Engine {
@@ -99,16 +119,12 @@ impl Engine {
                 balance: AtomicU32::new(0f32.to_bits()),
                 output: Mutex::new(None),
                 paused: AtomicBool::new(false),
-                tap: Mutex::new(Tap { buf: vec![0.0; TAP_LEN], written: 0 }),
-                base: Mutex::new(0.0),
-                eof_generation: AtomicU64::new(0),
-                error: Mutex::new(None),
+                volume: AtomicU32::new(0.8f32.to_bits()),
                 waker: Mutex::new(None),
             }),
             worker: None,
             generation: 0,
             status: Status::Stopped,
-            volume: 0.8,
         }
     }
 
@@ -125,16 +141,26 @@ impl Engine {
     /// Plays `path` from `start` seconds, replacing what was playing.
     pub fn open(&mut self, path: &Path, start: f64) {
         self.halt_worker();
+        // Silence the previous track immediately. Reuse its unit and PCM
+        // allocation if the first decoded packet has the same format.
+        let mut guard = self.shared.output.lock().unwrap();
+        if let Some(out) = guard.as_mut() {
+            if unsafe { hs_flush(out.handle) } != 0 {
+                *guard = None;
+            } else {
+                out.written = 0;
+            }
+        }
+        drop(guard);
         self.shared.paused.store(false, Relaxed);
         self.generation += 1;
-        let worker =
-            Arc::new(Worker { path: path.to_owned(), stop: AtomicBool::new(false), seek: Mutex::new(Some(start)) });
-        let job = Job {
-            generation: self.generation,
-            volume: self.volume,
-            shared: self.shared.clone(),
-            worker: worker.clone(),
-        };
+        let worker = Arc::new(Worker {
+            path: path.to_owned(),
+            stop: AtomicBool::new(false),
+            seek: Mutex::new(Some(start)),
+            event: Mutex::new(None),
+        });
+        let job = Job { shared: self.shared.clone(), worker: worker.clone() };
         std::thread::Builder::new()
             .name("headspace-decode".into())
             .spawn(move || job.run())
@@ -151,16 +177,21 @@ impl Engine {
         self.generation
     }
 
-    fn with_output(&self, f: impl FnOnce(&AudioOutput)) {
-        if let Some(out) = self.shared.output.lock().unwrap().as_ref() {
-            f(&out.audio);
+    fn set_playing(&self, playing: bool) {
+        if let Some(out) = self.shared.output.lock().unwrap().as_ref()
+            && unsafe { hs_play(out.handle, playing) } != 0
+        {
+            if let Some(worker) = &self.worker {
+                *worker.event.lock().unwrap() = Some(Event::Error("Audio output unavailable".into()));
+            }
+            self.shared.wake();
         }
     }
 
     pub fn pause(&mut self) {
         if self.status == Status::Playing {
             self.shared.paused.store(true, Relaxed);
-            self.with_output(|o| o.pause());
+            self.set_playing(false);
             self.status = Status::Paused;
         }
     }
@@ -168,18 +199,14 @@ impl Engine {
     pub fn resume(&mut self) {
         if self.status == Status::Paused {
             self.shared.paused.store(false, Relaxed);
-            self.with_output(|o| o.play());
+            self.set_playing(true);
             self.status = Status::Playing;
         }
     }
 
     pub fn stop(&mut self) {
         self.halt_worker();
-        self.with_output(|o| {
-            o.pause();
-            o.flush();
-        });
-        *self.shared.base.lock().unwrap() = 0.0;
+        *self.shared.output.lock().unwrap() = None;
         self.status = Status::Stopped;
     }
 
@@ -200,11 +227,7 @@ impl Engine {
             return target;
         }
         let guard = self.shared.output.lock().unwrap();
-        let base = *self.shared.base.lock().unwrap();
-        match guard.as_ref() {
-            Some(out) => base + out.audio.heard_frames() as f64 / out.rate as f64,
-            None => base,
-        }
+        guard.as_ref().map_or(0.0, |out| out.base + out.heard() as f64 / out.rate as f64)
     }
 
     /// Fills `out` with the mono samples heard most recently. Returns the sample
@@ -213,49 +236,36 @@ impl Engine {
         if self.status != Status::Playing {
             return None;
         }
-        let (heard, rate) = {
-            let guard = self.shared.output.lock().unwrap();
-            let o = guard.as_ref()?;
-            (o.audio.heard_frames(), o.rate)
-        };
-        let tap = self.shared.tap.lock().unwrap();
-        let end = heard.min(tap.written);
-        let n = out.len() as u64;
-        for (i, s) in out.iter_mut().enumerate() {
-            let frame = (end + i as u64).checked_sub(n);
-            *s = match frame {
-                Some(f) if tap.written - f < TAP_LEN as u64 => tap.buf[(f % TAP_LEN as u64) as usize],
-                _ => 0.0,
-            };
-        }
-        Some(rate)
+        let guard = self.shared.output.lock().unwrap();
+        let audio = guard.as_ref()?;
+        unsafe { hs_samples(audio.handle, out.as_mut_ptr(), out.len()) };
+        Some(audio.rate)
     }
 
     /// Track ends and errors since the last call.
     pub fn events(&mut self) -> Vec<Event> {
-        let mut events = Vec::new();
-        if let Some((generation, msg)) = self.shared.error.lock().unwrap().take()
-            && generation == self.generation
-        {
-            self.status = Status::Stopped;
-            events.push(Event::Error(msg));
+        let Some(worker) = &self.worker else { return Vec::new() };
+        // A seek can arrive after the last frame but before the UI processes
+        // the end event. Keep the decoder alive to service that seek.
+        let pending = worker.seek.lock().unwrap().is_some();
+        let mut event = worker.event.lock().unwrap();
+        if matches!(*event, Some(Event::Ended)) && (pending || self.status == Status::Paused) {
+            return Vec::new();
         }
-        let mut ended = false;
-        self.with_output(|o| {
-            ended = o.take_events().iter().any(|e| matches!(e, AudioEvent::Ended));
-        });
-        if ended && self.status == Status::Playing && self.shared.eof_generation.load(Relaxed) == self.generation {
-            self.status = Status::Stopped;
-            events.push(Event::Ended);
-        }
-        events
+        let Some(event) = event.take() else { return Vec::new() };
+        worker.stop.store(true, Relaxed);
+        self.status = Status::Stopped;
+        // Keep path() available so the player can forget the finished position.
+        vec![event]
     }
 
     /// `level` is 0..=1; squared so the slider feels even to the ear.
     pub fn set_volume(&mut self, level: f32) {
-        self.volume = level.clamp(0.0, 1.0) * level.clamp(0.0, 1.0);
-        let v = self.volume;
-        self.with_output(|o| o.set_volume(v));
+        let v = level.clamp(0.0, 1.0).powi(2);
+        self.shared.volume.store(v.to_bits(), Relaxed);
+        if let Some(out) = self.shared.output.lock().unwrap().as_ref() {
+            unsafe { hs_volume(out.handle, v) };
+        }
     }
 
     /// -1 is full left, 1 full right.
@@ -326,8 +336,6 @@ impl Dsp {
 }
 
 struct Job {
-    generation: u64,
-    volume: f32,
     shared: Arc<Shared>,
     worker: Arc<Worker>,
 }
@@ -366,73 +374,48 @@ impl Job {
         if self.stopped() {
             return;
         }
-        *self.shared.error.lock().unwrap() = Some((self.generation, msg));
+        *self.worker.event.lock().unwrap() = Some(Event::Error(msg));
         self.shared.wake();
     }
 
-    /// Reuses the open output when the format matches, otherwise opens a new one.
-    fn output_for(&self, rate: u32, channels: u16) -> Result<AudioOutput, String> {
+    fn reset_clock(&self, rate: u32, channels: usize, secs: f64) -> Result<(), String> {
         let mut guard = self.shared.output.lock().unwrap();
         if self.stopped() {
-            return Err("playback cancelled".into());
+            return Ok(());
         }
-        if let Some(out) = guard.as_ref().filter(|o| o.rate == rate && o.channels == channels) {
-            out.audio.pause();
-            out.audio.flush();
-            out.audio.take_events();
-            return Ok(out.audio.clone());
-        }
-        if let Some(old) = guard.take() {
-            old.audio.pause();
-            old.audio.flush();
-        }
-        let waker = self.shared.waker.lock().unwrap().clone();
-        let mut spec = AudioOutputSpec::new(SampleFormat::F32, rate, channels)
-            .buffer_duration(BUFFER)
-            .volume(self.volume)
-            .app_name("Headspace")
-            .stream_name("Music");
-        if let Some(w) = waker {
-            spec = spec.waker(w);
-        }
-        let audio = AudioOutput::open(spec).map_err(|e| format!("audio output: {e}"))?;
-        *guard = Some(Output { audio: audio.clone(), rate, channels });
-        Ok(audio)
-    }
-
-    fn reset_clock(&self, out: &AudioOutput, secs: f64) {
-        // Serialize with pause/stop and replacement workers. A seek while
-        // paused should refill the queue without restarting the speakers.
-        let _guard = self.shared.output.lock().unwrap();
-        if self.stopped() {
-            return;
-        }
-        out.flush();
-        *self.shared.base.lock().unwrap() = secs;
-        self.shared.tap.lock().unwrap().written = 0;
-        if !self.shared.paused.load(Relaxed) {
-            out.play();
-        }
-    }
-
-    /// Returns the number of interleaved samples accepted by the output.
-    fn push(&self, out: &AudioOutput, pending: &[f32], channels: usize) -> usize {
-        let guard = self.shared.output.lock().unwrap();
-        if self.stopped() || guard.is_none() {
-            return 0;
-        }
-        let Ok(frames) = out.push_f32(pending) else { return 0 };
-        let taken = frames * channels;
-        if taken > 0 {
-            let mut tap = self.shared.tap.lock().unwrap();
-            for frame in pending[..taken].chunks_exact(channels) {
-                let mono = frame.iter().sum::<f32>() / channels as f32;
-                let at = (tap.written % TAP_LEN as u64) as usize;
-                tap.buf[at] = mono;
-                tap.written += 1;
+        if guard.as_ref().is_none_or(|out| out.rate != rate || out.channels != channels) {
+            // Loading the component for the first time can take hundreds
+            // of milliseconds. Do not hold the UI's position lock across it.
+            let old = guard.take();
+            drop(guard);
+            drop(old);
+            let handle = unsafe { hs_output(rate, channels as u32, FFT_SIZE as u32) };
+            if handle.is_null() {
+                return Err("Could not open audio output".into());
             }
+            let output = Output { handle, rate, channels, base: secs, written: 0 };
+            guard = self.shared.output.lock().unwrap();
+            if self.stopped() {
+                return Ok(());
+            }
+            *guard = Some(output);
         }
-        taken
+        let out = guard.as_mut().unwrap();
+        if out.written != 0 && unsafe { hs_flush(out.handle) } != 0 {
+            return Err("Could not reset audio output".into());
+        }
+        out.base = secs;
+        out.written = 0;
+        let mut event = self.worker.event.lock().unwrap();
+        if matches!(*event, Some(Event::Ended)) {
+            *event = None;
+        }
+        drop(event);
+        unsafe { hs_volume(out.handle, f32::from_bits(self.shared.volume.load(Relaxed))) };
+        if !self.shared.paused.load(Relaxed) && unsafe { hs_play(out.handle, true) } != 0 {
+            return Err("Could not start audio output".into());
+        }
+        Ok(())
     }
 
     fn run(self) {
@@ -440,7 +423,6 @@ impl Job {
             Ok(s) => s,
             Err(e) => return self.fail(e),
         };
-        let mut output: Option<(AudioOutput, usize)> = None;
         let mut dsp: Option<Dsp> = None;
         // Keep at most one decoded packet. This is a cursor into the conversion
         // buffer, so partial writes never copy or shift the unplayed tail.
@@ -461,7 +443,7 @@ impl Job {
             }
             let target = {
                 let mut pending = self.worker.seek.lock().unwrap();
-                if output.is_some() && applied.is_some() {
+                if dsp.is_some() && applied.is_some() {
                     if *pending == applied {
                         *pending = None;
                     }
@@ -486,23 +468,40 @@ impl Job {
                         offset = 0;
                         skip_until = Some(seeked.required_ts);
                         at_end = false;
-                        self.shared.eof_generation.store(0, Relaxed);
                         base = secs;
-                        if let Some((out, _)) = &output {
-                            self.reset_clock(out, secs);
+                        if let Some(d) = &dsp
+                            && let Err(msg) = self.reset_clock(d.rate, d.channels, secs)
+                        {
+                            return self.fail(msg);
                         }
                     }
                     Err(e) => eprintln!("seek failed: {e}"),
                 }
             }
 
-            if let (Some((out, channels)), Some(buf)) = (&output, &samples) {
+            if let Some(buf) = &samples {
                 let data = buf.samples();
-                if offset < data.len() {
-                    offset += self.push(out, &data[offset..], *channels);
+                if offset < data.len() || at_end {
+                    let mut guard = self.shared.output.lock().unwrap();
+                    if self.stopped() {
+                        return;
+                    }
+                    let Some(out) = guard.as_mut() else { return };
+                    if offset < data.len() {
+                        offset += out.push(&data[offset..]);
+                    }
+                    if at_end && out.heard() == out.written {
+                        drop(guard);
+                        let mut event = self.worker.event.lock().unwrap();
+                        if event.is_none() {
+                            *event = Some(Event::Ended);
+                            drop(event);
+                            self.shared.wake();
+                        }
+                    }
                 }
                 if offset < data.len() || at_end {
-                    let idle = at_end || self.shared.paused.load(Relaxed);
+                    let idle = self.shared.paused.load(Relaxed);
                     std::thread::sleep(Duration::from_millis(if idle { 60 } else { 15 }));
                     continue;
                 }
@@ -510,19 +509,13 @@ impl Job {
 
             let packet = match s.format.next_packet() {
                 Ok(p) => p,
-                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => match &output {
-                    Some((out, _)) => {
-                        let _guard = self.shared.output.lock().unwrap();
-                        if self.stopped() {
-                            return;
-                        }
-                        at_end = true;
-                        self.shared.eof_generation.store(self.generation, Relaxed);
-                        out.finish();
-                        continue;
+                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    if dsp.is_none() {
+                        return self.fail("the file holds no audio".into());
                     }
-                    None => return self.fail("the file holds no audio".into()),
-                },
+                    at_end = true;
+                    continue;
+                }
                 Err(SymError::ResetRequired) => {
                     s.decoder.reset();
                     continue;
@@ -557,17 +550,11 @@ impl Job {
             };
             buf.copy_interleaved_ref(decoded);
 
-            if output.as_ref().is_none_or(|(_, c)| *c != channels) || dsp.as_ref().is_none_or(|d| d.rate != spec.rate) {
-                let out = match self.output_for(spec.rate, channels as u16) {
-                    Ok(o) => o,
-                    Err(e) => return self.fail(e),
-                };
-                self.reset_clock(&out, base);
-                if self.stopped() {
-                    return;
+            if dsp.as_ref().is_none_or(|d| d.channels != channels || d.rate != spec.rate) {
+                if let Err(msg) = self.reset_clock(spec.rate, channels, base) {
+                    return self.fail(msg);
                 }
                 dsp = Some(Dsp::new(spec.rate, channels));
-                output = Some((out, channels));
             }
             if let Some(d) = dsp.as_mut() {
                 d.process(&self.shared, &mut buf.samples_mut()[offset..]);
@@ -580,6 +567,18 @@ impl Job {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn balance_is_applied_before_the_visualization_tap() {
+        let engine = Engine::new();
+        let mut dsp = Dsp::new(44100, 2);
+        for (balance, expected) in [(-1.0, [0.8, 0.0]), (0.0, [0.8, -0.6]), (1.0, [0.0, -0.6])] {
+            engine.set_balance(balance);
+            let mut frame = [0.8, -0.6];
+            dsp.process(&engine.shared, &mut frame);
+            assert_eq!(frame, expected);
+        }
+    }
 
     /// Plays real files through the default output at volume 0. Run with
     /// `HEADSPACE_TEST_MUSIC=<dir> cargo test -- --ignored`.
@@ -618,6 +617,8 @@ mod tests {
             println!("{}: {pos:.2}s heard, tap rms {rms:.2}", file.file_name().unwrap().to_string_lossy());
         }
 
+        // A paused seek must discard the old ring history. A queued
+        // packet is not audible until the render callback consumes it.
         engine.pause();
         engine.seek(0.5);
         std::thread::sleep(Duration::from_millis(350));
@@ -644,5 +645,6 @@ mod tests {
         }
         assert!(ended, "no end event");
         assert_eq!(engine.status, Status::Stopped);
+        assert_eq!(engine.path(), Some(last.as_path()), "finished file must be available for resume cleanup");
     }
 }

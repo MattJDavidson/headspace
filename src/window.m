@@ -81,14 +81,15 @@ void hs_wake(void) {
     });
 }
 
-void hs_present(uint32_t index, const uint8_t *bytes, size_t w, size_t h, float x, float y) {
+extern void hs_free_pixels(void *, const void *, size_t);
+
+void hs_present(uint32_t index, const uint8_t *bytes, size_t w, size_t h, float x, float y, bool owned) {
     CALayer *layer = player.parts[index];
     if (!bytes) {
         layer.contents = nil;
         return;
     }
-    bool fixed = index == HeadLayer;
-    if (fixed && layer.contents)
+    if (!owned && index == HeadLayer && layer.contents)
         return;
     CGRect frame = CGRectMake(x, player.nativeSize.height - y - h, w, h);
     CGPoint position = CGPointMake(x + layer.anchorPoint.x * w, frame.origin.y);
@@ -100,15 +101,17 @@ void hs_present(uint32_t index, const uint8_t *bytes, size_t w, size_t h, float 
         [layer addAnimation:slide forKey:@"slide"];
     }
     layer.frame = frame;
-    CFDataRef data = fixed ? CFDataCreateWithBytesNoCopy(NULL, bytes, 4 * w * h, kCFAllocatorNull)
-                           : CFDataCreate(NULL, bytes, 4 * w * h);
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+    CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, bytes, 4 * w * h, owned ? hs_free_pixels : NULL);
+    if (!provider) {
+        if (owned)
+            hs_free_pixels(NULL, bytes, 4 * w * h);
+        return;
+    }
     CGImageRef image = CGImageCreate(w, h, 8, 32, 4 * w, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast,
                                      provider, NULL, false, kCGRenderingIntentDefault);
     layer.contents = (__bridge id)image;
     CGImageRelease(image);
     CGDataProviderRelease(provider);
-    CFRelease(data);
 }
 
 void hs_text(uint8_t *bytes, size_t w, size_t h, const uint8_t *utf8, size_t len, float x, float y, float width,

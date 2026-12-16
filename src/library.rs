@@ -6,6 +6,7 @@ use lofty::config::ParseOptions;
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use rune_core::Waker;
+use serde::de::{Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::BufReader;
@@ -20,8 +21,8 @@ pub const EXTENSIONS: &[&str] = &["mp3", "flac", "m4a", "m4b", "mp4", "aac", "wa
 pub struct Track {
     pub path: PathBuf,
     pub title: String,
-    pub artist: String,
-    pub album: String,
+    pub artist: Arc<str>,
+    pub album: Arc<str>,
     pub disc: u32,
     pub number: u32,
     pub secs: f32,
@@ -29,6 +30,16 @@ pub struct Track {
 }
 
 impl Track {
+    // Both the cache and the live index are sorted by artist and album.
+    fn share_tags(&mut self, previous: &Track) {
+        if self.artist == previous.artist {
+            self.artist = previous.artist.clone();
+        }
+        if self.album == previous.album {
+            self.album = previous.album.clone();
+        }
+    }
+
     pub fn album_key(&self) -> String {
         format!("{} — {}", self.artist, self.album)
     }
@@ -46,6 +57,37 @@ struct Cache<P, T> {
     tracks: T,
 }
 
+// Coalesce repeated strings while reading. Waiting until the whole JSON
+// array is decoded would still allocate two strings per track at peak.
+struct CachedTracks(Vec<Track>);
+
+impl<'de> Deserialize<'de> for CachedTracks {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Tracks;
+
+        impl<'de> Visitor<'de> for Tracks {
+            type Value = CachedTracks;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array of cached tracks")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<CachedTracks, A::Error> {
+                let mut tracks = Vec::new();
+                while let Some(mut track) = seq.next_element::<Track>()? {
+                    if let Some(previous) = tracks.last() {
+                        track.share_tags(previous);
+                    }
+                    tracks.push(track);
+                }
+                Ok(CachedTracks(tracks))
+            }
+        }
+
+        deserializer.deserialize_seq(Tracks)
+    }
+}
+
 fn cache_path() -> PathBuf {
     data_dir().join("library.json")
 }
@@ -53,9 +95,9 @@ fn cache_path() -> PathBuf {
 pub fn load_cache(root: &Path) -> Vec<Track> {
     std::fs::File::open(cache_path())
         .ok()
-        .and_then(|file| serde_json::from_reader::<_, Cache<PathBuf, Vec<Track>>>(BufReader::new(file)).ok())
+        .and_then(|file| serde_json::from_reader::<_, Cache<PathBuf, CachedTracks>>(BufReader::new(file)).ok())
         .filter(|c| c.root == root)
-        .map(|c| c.tracks)
+        .map(|c| c.tracks.0)
         .unwrap_or_default()
 }
 
@@ -82,8 +124,8 @@ pub fn read_track(path: &Path) -> Track {
     let mut track = Track {
         path: path.to_owned(),
         title: stem,
-        artist: String::from("Unknown Artist"),
-        album: path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        artist: "Unknown Artist".into(),
+        album: path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into()).unwrap_or_default(),
         disc: 0,
         number: 0,
         secs: 0.0,
@@ -93,14 +135,15 @@ pub fn read_track(path: &Path) -> Track {
     if let Ok(file) = parsed {
         track.secs = file.properties().duration().as_secs_f32();
         if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
-            let set = |field: &mut String, v: Option<std::borrow::Cow<'_, str>>| {
-                if let Some(v) = v.filter(|v| !v.trim().is_empty()) {
-                    *field = v.trim().to_owned();
-                }
-            };
-            set(&mut track.title, tag.title());
-            set(&mut track.artist, tag.artist());
-            set(&mut track.album, tag.album());
+            if let Some(v) = tag.title().filter(|s| !s.trim().is_empty()) {
+                track.title = v.trim().to_owned();
+            }
+            if let Some(v) = tag.artist().filter(|s| !s.trim().is_empty()) {
+                track.artist = v.trim().into();
+            }
+            if let Some(v) = tag.album().filter(|s| !s.trim().is_empty()) {
+                track.album = v.trim().into();
+            }
             track.disc = tag.disk().unwrap_or(0);
             track.number = tag.track().unwrap_or(0);
         }
@@ -112,6 +155,10 @@ pub fn sort(tracks: &mut [Track]) {
     tracks.sort_by_cached_key(|t| {
         (t.artist.to_lowercase(), t.album.to_lowercase(), t.disc, t.number, t.title.to_lowercase())
     });
+    for i in 1..tracks.len() {
+        let (before, after) = tracks.split_at_mut(i);
+        after[0].share_tags(&before[i - 1]);
+    }
 }
 
 /// Scans `root` on a background thread.
@@ -182,6 +229,16 @@ pub fn cover_art(path: &Path, w: usize, h: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_tags_are_shared_without_changing_cache_data() {
+        let tracks = [read_track(Path::new("album/a.mp3")), read_track(Path::new("album/b.mp3"))];
+        let json = serde_json::to_vec(&tracks).unwrap();
+        let CachedTracks(loaded) = serde_json::from_slice(&json).unwrap();
+        assert!(Arc::ptr_eq(&loaded[0].artist, &loaded[1].artist));
+        assert!(Arc::ptr_eq(&loaded[0].album, &loaded[1].album));
+        assert_eq!(json, serde_json::to_vec(&loaded).unwrap());
+    }
 
     #[test]
     fn recognizes_m4b_audiobooks_by_extension() {

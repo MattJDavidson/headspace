@@ -268,7 +268,7 @@ impl State {
         self.chapters = Vec::new();
         self.chapter_rx = chapters::load(track, self.waker.clone());
         self.notice =
-            Some(Notice { title: track.title.clone(), detail: track.artist.clone(), until: now() + NOTICE_SECS });
+            Some(Notice { title: track.title.clone(), detail: track.artist.to_string(), until: now() + NOTICE_SECS });
         if let Some(m) = self.media.as_mut() {
             m.set_track(track);
         }

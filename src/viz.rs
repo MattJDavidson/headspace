@@ -43,32 +43,39 @@ fn ramp(v: f32) -> [f32; 3] {
 impl Viz {
     pub fn new(mask: Bitmap) -> Self {
         let (w, h) = (mask.w, mask.h);
-        let mut v =
-            Self { w, h, mask, accum: Vec::new(), scratch: Vec::new(), rgba: vec![0; w * h * 4], cover: None, t: 0.0 };
-        v.clear();
-        v
+        Self { w, h, mask, accum: Vec::new(), scratch: Vec::new(), rgba: Vec::new(), cover: None, t: 0.0 }
     }
 
-    pub fn rgba(&self) -> &[u8] {
-        &self.rgba
+    /// The original screen bitmap is already black with transparent corners.
+    /// Only animated frames and actual artwork need writable pixels.
+    pub fn take_frame(&mut self) -> std::borrow::Cow<'static, [u8]> {
+        if self.rgba.is_empty() {
+            std::borrow::Cow::Borrowed(self.mask.pixels)
+        } else {
+            std::borrow::Cow::Owned(std::mem::take(&mut self.rgba))
+        }
     }
 
-    /// A black screen.
     pub fn clear(&mut self) {
         self.accum = Vec::new();
         self.scratch = Vec::new();
-        for (out, mask) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(self.mask.pixels.as_chunks::<4>().0) {
-            out.copy_from_slice(&[0, 0, 0, mask[3]]);
-        }
+        self.rgba = Vec::new();
     }
 
     pub fn render(&mut self, preset: usize, an: &Analyzer, dt: f32) {
         self.t += dt;
+        if preset > ALBUM_ART || (preset == ALBUM_ART && self.cover.is_none()) {
+            return self.clear();
+        }
+        self.rgba.clear();
+        self.rgba.extend_from_slice(self.mask.pixels);
         if preset != 3 {
             self.scratch = Vec::new();
         }
         if (1..ALBUM_ART).contains(&preset) {
             self.accum.resize(self.w * self.h, [0.0; 3]);
+        } else {
+            self.accum = Vec::new();
         }
         match preset {
             0 => return self.bars(an),
@@ -76,7 +83,6 @@ impl Viz {
             2 => self.spectrogram(an),
             3 => self.tunnel(an),
             ALBUM_ART => {
-                self.clear();
                 if let Some(cover) = &self.cover {
                     for (out, src) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(cover.as_chunks::<4>().0) {
                         if out[3] != 0 {
@@ -120,7 +126,6 @@ impl Viz {
     fn bars(&mut self, an: &Analyzer) {
         const N: usize = 32;
         let (w, h) = (self.w, self.h);
-        self.clear();
         // The screen's rounded top corners hide its edges, so keep bars off them.
         let (top, bottom) = (14usize, h - 6);
         let span = (bottom - top) as f32;
@@ -215,13 +220,27 @@ mod tests {
     use crate::skin::Skin;
 
     #[test]
+    fn idle_screen_uses_the_read_only_black_bitmap() {
+        let screen = Skin::load().screen;
+        assert!(screen.pixels.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3]));
+        let mut viz = Viz::new(screen);
+        assert_eq!(viz.take_frame().as_ptr(), screen.pixels.as_ptr());
+        viz.render(0, &Analyzer::new(), 0.1);
+        let owned = viz.take_frame();
+        assert_ne!(owned.as_ptr(), screen.pixels.as_ptr());
+        assert_eq!(viz.rgba.capacity(), 0);
+        viz.clear();
+        assert_eq!(viz.take_frame().as_ptr(), screen.pixels.as_ptr());
+    }
+
+    #[test]
     fn bars_use_only_the_screen_and_release_feedback_buffers() {
         let screen = Skin::load().screen;
         let mut viz = Viz::new(screen);
         let mut an = Analyzer::new();
         an.bins.fill(0.75);
         viz.render(0, &an, 1.0 / 30.0);
-        assert!(viz.rgba().as_chunks::<4>().0.iter().any(|p| p[1] > 0));
+        assert!(viz.take_frame().as_chunks::<4>().0.iter().any(|p| p[1] > 0));
         assert_eq!(viz.accum.capacity(), 0);
         viz.render(3, &an, 1.0 / 30.0);
         assert_eq!(viz.scratch.len(), screen.w * screen.h);
@@ -238,7 +257,7 @@ mod tests {
         viz.set_cover(Some(vec![255; screen.w * screen.h * 4]));
         for preset in 0..PRESETS.len() {
             viz.render(preset, &an, 1.0 / 30.0);
-            for (p, mask) in viz.rgba().as_chunks::<4>().0.iter().zip(screen.pixels.as_chunks::<4>().0) {
+            for (p, mask) in viz.take_frame().as_chunks::<4>().0.iter().zip(screen.pixels.as_chunks::<4>().0) {
                 assert_eq!(p[3], mask[3]);
                 if p[3] == 0 {
                     assert_eq!(*p, [0; 4]);

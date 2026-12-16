@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 [ -d skin ] || ./scripts/fetch-skin.sh
-cargo build --release
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release
 app=dist/Headspace.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -33,6 +33,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>
+  <!-- libmalloc reads these process-local settings before main. -->
+  <key>LSEnvironment</key>
+  <dict>
+    <key>MallocSpaceEfficient</key><string>1</string>
+    <key>MallocMaxMagazines</key><string>1</string>
+  </dict>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
