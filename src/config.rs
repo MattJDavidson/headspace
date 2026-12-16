@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const RESUME_LIMIT: usize = 10;
@@ -57,14 +56,23 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// Writes via a temporary file so a crash never leaves half a file.
-pub fn write_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, value: &impl Serialize, capacity: usize) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    let mut writer = BufWriter::new(std::fs::File::create(&tmp)?);
-    serde_json::to_writer(&mut writer, value)?;
-    writer.flush()?;
+    // Serialize directly into a single write for settings and typical
+    // caches. Bound the extra buffer for very large music libraries.
+    if capacity <= 1024 * 1024 {
+        let mut bytes = Vec::with_capacity(capacity);
+        serde_json::to_writer(&mut bytes, value)?;
+        std::fs::write(&tmp, bytes)?;
+    } else {
+        use std::io::{BufWriter, Write};
+        let mut writer = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&tmp)?);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+    }
     std::fs::rename(tmp, path)
 }
 
@@ -105,7 +113,7 @@ impl Config {
     }
 
     pub fn save(&self) {
-        if let Err(e) = write_atomic(&Self::path(), self) {
+        if let Err(e) = write_atomic(&Self::path(), self, 4096) {
             eprintln!("could not save settings: {e}");
         }
     }
@@ -114,6 +122,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_writers_replace_only_complete_json() {
+        let dir = std::env::temp_dir().join(format!("headspace-json-{}", std::process::id()));
+        let path = dir.join("test.json");
+        let invalid = std::collections::HashMap::from([((1, 2), 3)]);
+        for capacity in [4096, 2 * 1024 * 1024] {
+            write_atomic(&path, &capacity, capacity).unwrap();
+            assert!(write_atomic(&path, &invalid, capacity).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), capacity.to_string());
+        }
+        std::fs::remove_file(path.with_extension("tmp")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn resume_keeps_ten_unique_paths_across_launches() {

@@ -15,6 +15,9 @@ pub fn bench(folder: &Path) {
             black_box(&pcm);
         });
         println!("{name} {:.2} Msamples/s", pcm.len() as f64 / us);
+        if name == "ten" {
+            crate::dsp::bench_apple_eq(gains, &input);
+        }
     }
     for ext in ["mp3", "flac", "m4a", "m4b", "wav", "aac"] {
         let file = folder.join(format!("track.{ext}"));

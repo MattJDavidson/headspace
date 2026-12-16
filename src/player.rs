@@ -123,9 +123,12 @@ impl State {
 
     pub fn setup(&mut self, waker: Waker) {
         self.engine.set_waker(waker.clone());
-        self.media = media::Media::new(waker.clone());
         self.waker = Some(waker);
         self.rescan();
+    }
+
+    pub fn connect_media(&mut self) {
+        self.media = self.waker.clone().and_then(media::Media::new);
     }
 
     pub fn scale(&self) -> f32 {

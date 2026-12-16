@@ -5,7 +5,9 @@ fn main() {
     cc::Build::new().file("src/window.m").flag("-fobjc-arc").compile("window");
     println!("cargo:rerun-if-changed=src/accelerate.c");
     cc::Build::new().file("src/accelerate.c").compile("accelerate");
-    for framework in ["Accelerate", "AppKit", "QuartzCore", "CoreGraphics", "CoreText", "ImageIO"] {
+    println!("cargo:rerun-if-changed=src/trails.c");
+    cc::Build::new().file("src/trails.c").flag("-ffp-contract=off").compile("trails");
+    for framework in ["Accelerate", "AppKit", "QuartzCore", "CoreGraphics", "CoreText", "ImageIO", "IOSurface"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 

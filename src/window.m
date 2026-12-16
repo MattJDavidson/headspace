@@ -1,6 +1,7 @@
 // Small AppKit host for the bitmap player. See macos.rs for the main-thread
 // callbacks. No window-sized backing image is allocated by the player.
 #import <AppKit/AppKit.h>
+#import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
@@ -27,7 +28,7 @@ enum {
 enum { Down, Move, Up };
 enum { NoAction, Minimize, Quit, Drag, ListMenu, Folder };
 
-extern void hs_start(void), hs_directory(void), hs_save(void);
+extern void hs_start(void), hs_connect_media(void), hs_directory(void), hs_save(void);
 extern Options hs_options(void);
 extern bool hs_playback_menus(void *, void *);
 extern double hs_tick(bool);
@@ -82,6 +83,50 @@ void hs_wake(void) {
     });
 }
 
+// Keep immutable screen frames until both the layer and the compositor
+// are done. Fall back to a CGImage if all three surfaces are busy.
+static bool presentScreen(CALayer *layer, const uint8_t *bytes, size_t w, size_t h) {
+    static IOSurfaceRef pool[3];
+    static unsigned next;
+    for (unsigned i = 0; i < 3; i++) {
+        unsigned slot = next;
+        next = (next + 1) % 3;
+        IOSurfaceRef surface = pool[slot];
+        if (!surface) {
+            NSDictionary *attrs = @{
+                (__bridge NSString *)kIOSurfaceWidth : @(w),
+                (__bridge NSString *)kIOSurfaceHeight : @(h),
+                (__bridge NSString *)kIOSurfaceBytesPerElement : @4,
+                (__bridge NSString *)kIOSurfacePixelFormat : @((uint32_t)'BGRA')
+            };
+            surface = IOSurfaceCreate((__bridge CFDictionaryRef)attrs);
+            if (!surface) return false;
+            CFPropertyListRef color = CGColorSpaceCopyPropertyList(space);
+            IOSurfaceSetValue(surface, kIOSurfaceColorSpace, color);
+            CFRelease(color);
+            pool[slot] = surface;
+        }
+        if (layer.contents == (__bridge id)surface || IOSurfaceIsInUse(surface) ||
+            IOSurfaceGetWidth(surface) != w || IOSurfaceGetHeight(surface) != h)
+            continue;
+        if (IOSurfaceLock(surface, kIOSurfaceLockAvoidSync, NULL)) continue;
+        uint8_t *dst = IOSurfaceGetBaseAddress(surface);
+        size_t stride = IOSurfaceGetBytesPerRow(surface);
+        for (size_t y = 0; y < h; ++y, dst += stride, bytes += 4*w) {
+            for (size_t x = 0; x < 4*w; x += 4) {
+                dst[x]   = bytes[x+2];
+                dst[x+1] = bytes[x+1];
+                dst[x+2] = bytes[x];
+                dst[x+3] = bytes[x+3];
+            }
+        }
+        IOSurfaceUnlock(surface, kIOSurfaceLockAvoidSync, NULL);
+        layer.contents = (__bridge id)surface;
+        return true;
+    }
+    return false;
+}
+
 void hs_present(uint32_t index, const uint8_t *bytes, size_t w, size_t h, float x, float y) {
     CALayer *layer = player.parts[index];
     if (!bytes) {
@@ -102,6 +147,7 @@ void hs_present(uint32_t index, const uint8_t *bytes, size_t w, size_t h, float 
     }
     if (index != ScreenLayer || !layer.contents)
         layer.frame = frame;
+    if (index == ScreenLayer && presentScreen(layer, bytes, w, h)) return;
     // Core Animation may retain pixels beyond the next Rust frame.
     CFDataRef data = fixed ? CFDataCreateWithBytesNoCopy(NULL, bytes, 4 * w * h, kCFAllocatorNull)
                            : CFDataCreate(NULL, bytes, 4 * w * h);
@@ -514,6 +560,20 @@ void hs_run(float width, float height, double x, double y, float duration) {
                                            owner:player
                                         userInfo:nil]];
         NSApp.delegate = player;
+        hs_start();
+        [player applyOptions];
+        if (isfinite(x) && isfinite(y)) {
+            [window setFrameTopLeftPoint:NSMakePoint(x, NSMaxY(NSScreen.screens.firstObject.frame) - y)];
+        } else
+            [window center];
+        window.delegate = player;
+        [window makeFirstResponder:player];
+        [player tick:YES];
+        [window makeKeyAndOrderFront:nil];
+        // Submit the first frame before registering global commands. Both
+        // menus and Now Playing are ready before AppKit dispatches events.
+        [window displayIfNeeded];
+        [CATransaction flush];
         NSMenu *bar = [NSMenu new];
         NSMenu *app = [[NSMenu alloc] initWithTitle:@"Headspace"];
         [bar addItemWithTitle:@"Headspace" action:nil keyEquivalent:@""].submenu = app;
@@ -527,16 +587,7 @@ void hs_run(float width, float height, double x, double y, float duration) {
         playback.delegate = player;
         [bar addItemWithTitle:playback.title action:nil keyEquivalent:@""].submenu = playback;
         NSApp.mainMenu = bar;
-        hs_start();
-        [player applyOptions];
-        if (isfinite(x) && isfinite(y)) {
-            [window setFrameTopLeftPoint:NSMakePoint(x, NSMaxY(NSScreen.screens.firstObject.frame) - y)];
-        } else
-            [window center];
-        window.delegate = player;
-        [window makeFirstResponder:player];
-        [player tick:YES];
-        [window makeKeyAndOrderFront:nil];
+        hs_connect_media();
     }
     [NSApp run];
 }

@@ -72,6 +72,11 @@ extern "C" fn hs_start() {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn hs_connect_media() {
+    PLAYER.with_borrow_mut(State::connect_media);
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn hs_options() -> Options {
     PLAYER.with_borrow(|s| Options {
         scale: s.scale(),

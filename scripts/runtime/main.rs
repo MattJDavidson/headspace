@@ -47,6 +47,16 @@ extern "C" fn micro() {
             reference.extend_from_slice(v.rgba());
         }
     }
+    // Collapse all 240 sparks onto the center, then let the saturated
+    // echoes spread and fade. Repeated low-precision additions drift here.
+    let mut tunnel = viz::Viz::new(mask);
+    let mut burst = Analyzer::new();
+    burst.treble = 1.;
+    for i in 0..180 {
+        burst.wave.fill(if i < 90 { -1. / 3. } else { 0. });
+        tunnel.render(3, &burst, 1. / 30.);
+        reference.extend_from_slice(tunnel.rgba());
+    }
     std::fs::write(home.join("pixels"), reference).unwrap();
     for (preset, name) in viz::PRESETS.iter().enumerate() {
         let mut i = 0;
@@ -59,6 +69,16 @@ extern "C" fn micro() {
             v.render(preset, black_box(&an), 1. / 30.);
             black_box(v.rgba());
         });
+        if matches!(preset, 1 | 3) {
+            measure(&format!("{name} moving"), 500, || {
+                an.wave.rotate_left(17);
+                i = (i + 1) % dsp::BINS;
+                an.bass = an.bins[i];
+                an.treble = an.bins[(i + 3) % dsp::BINS];
+                v.render(preset, black_box(&an), 1. / 30.);
+                black_box(v.rgba());
+            });
+        }
     }
     let mut s = player::State::new(config::Config {
         pl_open: true,
@@ -156,6 +176,11 @@ extern "C" fn micro() {
     unsafe {
         capture();
     }
+    // Include non-grey screen pixels in the retained-layer comparison to
+    // catch channel-order or stride errors in the IOSurface path.
+    an.bins.fill(0.8);
+    s.viz.render(0, &an, 1. / 30.);
+    s.screen_dirty = true;
     s.cfg.eq_open = false;
     s.cfg.pl_open = false;
     view::draw(&mut s, true);

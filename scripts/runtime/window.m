@@ -16,6 +16,59 @@ static task_power_info_data_t power_info(void) {
     return data;
 }
 
+#import <libproc.h>
+#import <pthread.h>
+#import <sys/resource.h>
+
+// Take snapshots outside the timed interval. Group short-lived workers into
+// the residual rather than assigning their CPU time to a reused thread port.
+static NSDictionary *threads(void) {
+    thread_act_array_t list;
+    mach_msg_type_number_t count;
+    if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) abort();
+    NSMutableDictionary *times = [NSMutableDictionary new];
+    for (unsigned i = 0; i < count; i++) {
+        thread_identifier_info_data_t idInfo;
+        thread_basic_info_data_t info;
+        mach_msg_type_number_t n = THREAD_IDENTIFIER_INFO_COUNT;
+        thread_t thread = list[i];
+        if (thread_info(thread, THREAD_IDENTIFIER_INFO, (thread_info_t)&idInfo, &n) == KERN_SUCCESS) {
+            n = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&info, &n) == KERN_SUCCESS) {
+                double us = (info.user_time.seconds + info.system_time.seconds) * 1e6 +
+                            info.user_time.microseconds + info.system_time.microseconds;
+                char name[128] = "";
+                pthread_t p = pthread_from_mach_thread_np(thread);
+                if (p) pthread_getname_np(p, name, sizeof(name));
+                NSString *label = p == pthread_self() ? @"main" : name[0] ? @(name) : @"other";
+                times[@(idInfo.thread_id)] = @[label, @(us)];
+            }
+        }
+        mach_port_deallocate(mach_task_self(), thread);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(thread_t));
+    return times;
+}
+
+static struct rusage_info_v4 usage(void) {
+    struct rusage_info_v4 data = {0};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&data)) abort();
+    return data;
+}
+
+static void breakdown(NSDictionary *before, struct rusage_info_v4 begin, double dt) {
+    struct rusage_info_v4 end = usage();
+    NSDictionary *after = threads();
+    printf("instructions %.2f M/s cycles %.2f M/s tick wall %.2f ms/s\n",
+           (end.ri_instructions - begin.ri_instructions)/1e6/dt,
+           (end.ri_cycles - begin.ri_cycles)/1e6/dt, tickTime*1000/dt);
+    for (NSNumber *key in before) {
+        if (!after[key]) continue;
+        double ms = ([after[key][1] doubleValue] - [before[key][1] doubleValue])/1000/dt;
+        if (ms >= 0.01) printf("thread %s %.3f ms/s\n", [before[key][0] UTF8String], ms);
+    }
+}
+
 static void bench_start(void) {
     setbuf(stdout, NULL);
     puts("paint");
@@ -42,6 +95,9 @@ static void bench_start(void) {
     [player openURLs:@[[NSURL fileURLWithPath:path]]];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         double pos = live_position(true);
+        NSDictionary *before = threads();
+        struct rusage_info_v4 beginUsage = usage();
+        tickTime = 0;
         int start = frames;
         uint64_t prev = waits();
         task_power_info_data_t info = power_info();
@@ -57,6 +113,7 @@ static void bench_start(void) {
                    (end.task_platform_idle_wakeups-info.task_platform_idle_wakeups)/dt,
                    (frames-start)/dt, audio, dt);
             printf("decoder waits/s %.2f\n", (waits()-prev)/dt);
+            breakdown(before, beginUsage, dt);
             if (fabs(audio-dt) > 0.2) exit(1);
             if (hs_options().viz != 5) exit(0);
             pause_playback();
@@ -128,6 +185,18 @@ void capture(void) {
         CGRect frame = part.frame;
         fwrite(&frame, sizeof(frame), 1, file);
         if (!part.contents) continue;
+#ifdef HS_SURFACES
+        if (CFGetTypeID((__bridge CFTypeRef)part.contents) == IOSurfaceGetTypeID()) {
+            IOSurfaceRef s = (__bridge IOSurfaceRef)part.contents;
+            if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL)) abort();
+            const uint8_t *row = IOSurfaceGetBaseAddress(s);
+            for (size_t y = 0; y < IOSurfaceGetHeight(s); y++, row += IOSurfaceGetBytesPerRow(s))
+                for (size_t x = 0; x < 4 * IOSurfaceGetWidth(s); x += 4)
+                    fwrite((uint8_t[]){row[x+2], row[x+1], row[x], row[x+3]}, 4, 1, file);
+            IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+            continue;
+        }
+#endif
         CFDataRef bytes = CGDataProviderCopyData(CGImageGetDataProvider((__bridge CGImageRef)part.contents));
         fwrite(CFDataGetBytePtr(bytes), 1, CFDataGetLength(bytes), file);
         CFRelease(bytes);

@@ -69,16 +69,25 @@ def build(revision):
     if not (SRC / "skin").exists():
         (SRC / "skin").symlink_to(ROOT / "skin")
     # Compile the same probes inside private modules in both trees.
-    for name in ("audio.rs", "main.rs", "window.m"):
+    for name in ("audio.rs", "dsp.rs", "main.rs", "window.m"):
         path = SRC / "src" / name
         code = path.read_text()
         if name == "window.m":
             assert "[window makeKeyAndOrderFront:nil];" in code
             code = code.replace("NSApplicationActivationPolicyRegular", "NSApplicationActivationPolicyAccessory")
-            code = code.replace("[window makeKeyAndOrderFront:nil];",
-                                "[window orderBack:nil]; [window displayIfNeeded]; [CATransaction flush]; bench_start();")
+            if "hs_connect_media();" in code:
+                code = code.replace("[window makeKeyAndOrderFront:nil];", "[window orderBack:nil];")
+                code = code.replace("[CATransaction flush];",
+                                    '[CATransaction flush]; if (!strcmp(getenv("BENCH"), "startup")) bench_start();')
+                code = code.replace("hs_connect_media();", "hs_connect_media(); bench_start();")
+            else:
+                code = code.replace("[window makeKeyAndOrderFront:nil];",
+                                    "[window orderBack:nil]; [window displayIfNeeded]; [CATransaction flush]; bench_start();")
             code = code.replace("void hs_run(", "static void bench_start(void);\nvoid hs_run(")
-            code = code.replace("static PlayerView *player;", "static int frames; static PlayerView *player;")
+            code = code.replace("static PlayerView *player;", "static double tickTime; static int frames; static PlayerView *player;")
+            code = code.replace("double delay = hs_tick(repaint);",
+                                "double t0 = CACurrentMediaTime(); double delay = hs_tick(repaint); "
+                                "tickTime += CACurrentMediaTime() - t0;")
             code = code.replace("CALayer *layer = player.parts[index];",
                                 "frames += index == ScreenLayer; CALayer *layer = player.parts[index];")
         if name == "audio.rs":
@@ -86,6 +95,8 @@ def build(revision):
             assert code.count(wait) == 1
             code = code.replace(wait, "crate::WAITS.fetch_add(1, Relaxed); " + wait)
         probe = (HERE / name).read_text()
+        if "IOSurfaceCreate(" in code:
+            probe = "#define HS_SURFACES\n" + probe
         if name == "audio.rs" and "struct Stream" in code and "impl Stream" not in code:
             probe = probe.replace("let mut samples = Default::default();",
                                   "let mut storage: Option<SampleBuffer<f32>> = None;")
@@ -110,11 +121,11 @@ def build(revision):
     subprocess.run(["./scripts/bundle.sh"], cwd=SRC, check=True)
 
 
-def launch(mode, preset=0):
+def launch(mode, preset=0, bundle=SRC / "dist/Headspace.app"):
     (DATA / "config.json").write_text(json.dumps(dict(volume=0, viz=preset, music_dir=str(LIB))))
     env = dict(os.environ, HOME=str(HOME), BENCH=mode)
     start = time.perf_counter()
-    with subprocess.Popen([SRC / "dist/Headspace.app/Contents/MacOS/Headspace"],
+    with subprocess.Popen([bundle / "Contents/MacOS/Headspace"],
                           env=env, stdout=subprocess.PIPE, text=True) as app:
         assert app.stdout.readline().strip() == "paint"
         ms = (time.perf_counter() - start) * 1000
@@ -123,24 +134,72 @@ def launch(mode, preset=0):
         return ms
 
 
+def verify():
+    """Compare retained layers, library data and all six presets including transitions."""
+    for name in ("layers", "library.json"):
+        if (WORK / "before" / name).read_bytes() != (WORK / "after" / name).read_bytes():
+            raise ValueError(f"{name} differs")
+    size = 216 * 159 * 4
+    peak = 0
+    with (WORK / "before/pixels").open("rb") as ref, (WORK / "after/pixels").open("rb") as new:
+        for i in range(720):
+            a, b = ref.read(size), new.read(size)
+            if len(a) != size or len(b) != size or a[3::4] != b[3::4]:
+                raise ValueError(f"frame {i} missing or alpha mask changed")
+            if a == b:
+                continue
+            # Scope and Tunnel leave fading trails, including while the
+            # spectrogram scrolls out the previous frame.
+            delta = max(abs(x - y) for x, y in zip(a, b))
+            if i < 60 or 420 <= i < 540 or delta > 2:
+                raise ValueError(f"frame {i} exceeds RGB tolerance (delta {delta})")
+            peak = max(peak, delta)
+        if ref.read(1) or new.read(1):
+            raise ValueError("unexpected extra frames")
+    print(f"Matched layers, library and 720 frame masks. Maximum RGB delta {peak}/255.", flush=True)
+
+
+def benchmark(args):
+    fixtures()
+    if args.only == "fixtures":
+        return
+    builds = [("before", args.compare), ("after", None)] if args.compare else [("player", args.rev)]
+    bundles = []
+    for label, revision in builds:
+        print(f"Building {label} ({revision or 'working tree'})", flush=True)
+        build(revision)
+        bundle = SRC / "dist/Headspace.app"
+        if args.compare:
+            dest = WORK / label
+            dest.mkdir(exist_ok=True)
+            shutil.rmtree(dest / "Headspace.app", ignore_errors=True)
+            bundle = Path(shutil.copytree(bundle, dest / "Headspace.app"))
+        bundles.append((label, bundle))
+        if args.only in (None, "micro"):
+            for _ in range(args.micro_runs):
+                launch("micro", bundle=bundle)
+            if args.compare:
+                for path in (HOME / "pixels", HOME / "layers", DATA / "library.json"):
+                    shutil.copy2(path, dest)
+        if args.only in (None, "startup"):
+            times = [launch("startup", bundle=bundle) for _ in range(7)]
+            print("startup ms", statistics.median(times), times, flush=True)
+    if args.compare and args.only in (None, "micro"):
+        verify()
+    if args.only in (None, "live"):
+        for run in range(args.runs):
+            for preset in (5, 0, 3, 1, 2):
+                for label, bundle in (reversed(bundles) if run % 2 else bundles):
+                    print(f"Live {label} round {run + 1}", flush=True)
+                    launch("live", preset, bundle)
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--rev", help="git revision, defaults to the working tree")
+    versions = cli.add_mutually_exclusive_group()
+    versions.add_argument("--rev", help="git revision, defaults to the working tree")
+    versions.add_argument("--compare", help="also build this revision, compare captures and alternate live runs")
     cli.add_argument("--only", choices=["micro", "live", "fixtures", "startup"])
     cli.add_argument("--micro-runs", type=int, default=1, help="independent microbenchmark launches")
     cli.add_argument("--runs", type=int, default=1, help="live playback rounds")
-    args = cli.parse_args()
-    fixtures()
-    if args.only == "fixtures":
-        raise SystemExit
-    build(args.rev)
-    if args.only in (None, "micro"):
-        for _ in range(args.micro_runs):
-            launch("micro")
-    if args.only in (None, "startup"):
-        times = [launch("startup") for _ in range(7)]
-        print("startup ms", statistics.median(times), times, flush=True)
-    if args.only in (None, "live"):
-        for _ in range(args.runs):
-            for preset in (0, 1, 2, 3, 5):
-                launch("live", preset)
+    benchmark(cli.parse_args())

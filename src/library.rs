@@ -61,7 +61,7 @@ pub fn load_cache(root: &Path) -> Vec<Track> {
 }
 
 fn save_cache(root: &Path, tracks: &[Track]) {
-    if let Err(e) = write_atomic(&cache_path(), &Cache { root, tracks }) {
+    if let Err(e) = write_atomic(&cache_path(), &Cache { root, tracks }, 256 * tracks.len()) {
         eprintln!("could not save library cache: {e}");
     }
 }

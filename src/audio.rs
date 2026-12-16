@@ -24,9 +24,11 @@ use symphonia::core::units::Time;
 
 /// Mono samples kept for the visualizations: enough to cover the output buffer
 /// at 96 kHz plus one analysis window.
-const TAP_LEN: usize = 1 << 14;
-/// Audio queued ahead of the speakers. Equalizer changes are heard after this.
-const BUFFER: Duration = Duration::from_millis(120);
+const TAP_LEN: usize = 1 << 15;
+// Split the latency budget between Rune's PCM ring and Core Audio. An
+// explicit device target also lets Rune batch writes into larger quanta.
+const BUFFER: Duration = Duration::from_millis(100);
+const DEVICE_BUFFER: Duration = Duration::from_millis(60);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -384,21 +386,30 @@ impl Dsp {
         }
         if let [left, right] = self.filters.as_mut_slice() {
             let stereo = frames.as_chunks_mut::<2>().0;
-            let mut bands = self.active.as_slice();
-            if let Ok(all) = <[usize; 10]>::try_from(bands) {
-                stereo_cascade(left, right, all, stereo);
-            } else {
-                while let Some((chunk, rest)) = bands.split_first_chunk::<4>() {
-                    stereo_cascade(left, right, *chunk, stereo);
-                    bands = rest;
+            let bands = self.active.as_slice();
+            if !bands.is_empty() {
+                let mut bank = [[Biquad::default(); 2]; 10];
+                for (pair, &i) in bank.iter_mut().zip(bands) {
+                    *pair = [left[i], right[i]];
                 }
-                for &i in bands {
-                    let (mut l, mut r) = (left[i], right[i]);
-                    for [a, b] in &mut *stereo {
+                let (paired, tail) = bank[..bands.len()].split_at_mut(bands.len() & !1);
+                match paired.len() {
+                    10 => Biquad::stereo::<5>(paired, stereo),
+                    8 => Biquad::stereo::<4>(paired, stereo),
+                    6 => Biquad::stereo::<3>(paired, stereo),
+                    4 => Biquad::stereo::<2>(paired, stereo),
+                    2 => Biquad::stereo::<1>(paired, stereo),
+                    _ => {}
+                }
+                if let Some([l, r]) = tail.first_mut() {
+                    for [a, b] in stereo {
                         *a = l.process(*a);
                         *b = r.process(*b);
                     }
-                    (left[i], right[i]) = (l, r);
+                }
+                for (&i, [l, r]) in bands.iter().zip(bank) {
+                    left[i] = l;
+                    right[i] = r;
                 }
             }
             let balance = f32::from_bits(shared.balance.load(Relaxed));
@@ -422,47 +433,6 @@ impl Dsp {
         }
         // Floating-point codecs can exceed full scale even with flat EQ.
         frames.iter_mut().for_each(|x| *x = x.clamp(-1.0, 1.0));
-    }
-}
-
-// Stagger sections by a frame so the CPU can run independent recurrences
-// in parallel without reassociating any filter arithmetic. Fill and drain
-// the pipeline inside each packet to preserve exact state on gain changes.
-fn stereo_cascade<const N: usize>(
-    left: &mut [Biquad; 10],
-    right: &mut [Biquad; 10],
-    bands: [usize; N],
-    frames: &mut [[f32; 2]],
-) {
-    let mut bank = bands.map(|i| [left[i], right[i]]);
-    let len = frames.len();
-    let mut delay = [[0.0; 2]; N];
-    for t in 0..frames.len() + N - 1 {
-        if t < len {
-            delay[0] = frames[t];
-        }
-        let mut step = |i: usize| {
-            let [x, y] = delay[i];
-            let out = [bank[i][0].process(x), bank[i][1].process(y)];
-            if i + 1 == N {
-                frames[t + 1 - N] = out;
-            } else {
-                delay[i + 1] = out;
-            }
-        };
-        if t >= N - 1 && t < len {
-            for i in (0..N).rev() {
-                step(i);
-            }
-        } else {
-            for i in ((t + 1).saturating_sub(len)..(t + 1).min(N)).rev() {
-                step(i);
-            }
-        }
-    }
-    for (i, [l, r]) in bands.into_iter().zip(bank) {
-        left[i] = l;
-        right[i] = r;
     }
 }
 
@@ -592,6 +562,7 @@ impl Job {
         let waker = self.shared.waker.lock().unwrap().clone();
         let mut spec = AudioOutputSpec::new(SampleFormat::F32, rate, channels)
             .buffer_duration(BUFFER)
+            .target_latency(DEVICE_BUFFER)
             .volume(self.volume)
             .app_name("Headspace")
             .stream_name("Music");
@@ -803,7 +774,7 @@ mod tests {
         for channels in [1, 2, 6] {
             let mut dsp = Dsp::new(44100, channels);
             let mut banks = vec![[Biquad::default(); 10]; channels];
-            for n in [10, 9, 5, 2, 0, 10] {
+            for n in [10, 9, 7, 6, 5, 3, 2, 1, 0, 10] {
                 let gains = std::array::from_fn(|i| if i < n { (i as f32 - 4.5) * 2. } else { 0. });
                 let balance = if n == 0 { 0. } else { -0.25 };
                 engine.set_eq(&gains);
@@ -813,7 +784,7 @@ mod tests {
                         filter.set_peaking(44100., EQ_FREQS[i], gains[i]);
                     }
                 }
-                for len in [0, 1, 3, 9, 10, 37, 1024] {
+                for len in [0, 1, 3, 4, 6, 8, 9, 10, 37, 1024, 1152] {
                     let mut samples: Vec<_> = (0..len * channels).map(|i| (i as f32 * 0.07).sin() * 1.1).collect();
                     let mut reference = samples.clone();
                     for frame in reference.chunks_exact_mut(channels) {

@@ -53,6 +53,100 @@ impl Biquad {
         self.z2 = self.b2 * x - self.a2 * y;
         y
     }
+
+    // Each vector contains two successive stereo filters. A one-frame
+    // stagger lets every section run concurrently, without reassociating
+    // the recurrence. Fill and drain inside the packet so a gain change or
+    // seek always sees the exact scalar delay state.
+    pub fn stereo<const PAIRS: usize>(bank: &mut [[Self; 2]], frames: &mut [[f32; 2]]) {
+        fn block(filters: &mut [Biquad; 2], frames: &mut [[f32; 2]]) {
+            for [l, r] in frames {
+                *l = filters[0].process(*l);
+                *r = filters[1].process(*r);
+            }
+        }
+        assert_eq!(bank.len(), 2 * PAIRS);
+        let n = frames.len();
+        let lag = bank.len() - 1;
+        if n <= lag {
+            for pair in bank {
+                block(pair, frames);
+            }
+            return;
+        }
+        for (i, pair) in bank.iter_mut().enumerate() {
+            block(pair, &mut frames[..lag - i]);
+        }
+
+        // After priming, the last output of section i is in frame lag-1-i.
+        // The last section has no downstream consumer.
+        let mut delay = std::array::from_fn::<_, PAIRS, _>(|i| {
+            let [l, r] = frames[lag - 1 - 2 * i];
+            let [a, b] = frames[lag.saturating_sub(2 + 2 * i)];
+            [l, r, a, b]
+        });
+        let pack = |get: fn(&Self) -> f32| {
+            std::array::from_fn::<_, PAIRS, _>(|i| std::array::from_fn::<_, 4, _>(|j| get(&bank[2 * i + j / 2][j % 2])))
+        };
+        let (b0, b1, b2, a2) = (pack(|f| f.b0), pack(|f| f.b1), pack(|f| f.b2), pack(|f| f.a2));
+        let (mut z1, mut z2) = (pack(|f| f.z1), pack(|f| f.z2));
+
+        #[cfg(target_arch = "aarch64")]
+        // Each load/store covers exactly one [f32; 4] or one stereo frame.
+        // NEON is available on every Apple silicon Mac.
+        unsafe {
+            use std::arch::aarch64::*;
+            let load = |p: [f32; 4]| vld1q_f32(p.as_ptr());
+            let (b0, b1, b2, a2) = (b0.map(load), b1.map(load), b2.map(load), a2.map(load));
+            let mut u = z1.map(load);
+            let mut v = z2.map(load);
+            let mut out = delay.map(load);
+            for t in lag..n {
+                let mut prev = vcombine_f32(vdup_n_f32(0.), vld1_f32(frames[t].as_ptr()));
+                for i in 0..PAIRS {
+                    let x = vextq_f32::<2>(prev, out[i]);
+                    prev = out[i];
+                    let y = vaddq_f32(vmulq_f32(b0[i], x), u[i]);
+                    // Peaking EQ has b1 == a1.
+                    u[i] = vaddq_f32(vsubq_f32(vmulq_f32(b1[i], x), vmulq_f32(b1[i], y)), v[i]);
+                    v[i] = vsubq_f32(vmulq_f32(b2[i], x), vmulq_f32(a2[i], y));
+                    out[i] = y;
+                }
+                vst1_f32(frames[t - lag].as_mut_ptr(), vget_high_f32(out[PAIRS - 1]));
+            }
+            for i in 0..PAIRS {
+                vst1q_f32(delay[i].as_mut_ptr(), out[i]);
+                vst1q_f32(z1[i].as_mut_ptr(), u[i]);
+                vst1q_f32(z2[i].as_mut_ptr(), v[i]);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for t in lag..n {
+            let mut prev = frames[t];
+            for i in 0..PAIRS {
+                let [l, r, a, b] = delay[i];
+                let x = [prev[0], prev[1], l, r];
+                let y = std::array::from_fn(|j| b0[i][j] * x[j] + z1[i][j]);
+                z1[i] = std::array::from_fn(|j| b1[i][j] * x[j] - b1[i][j] * y[j] + z2[i][j]);
+                z2[i] = std::array::from_fn(|j| b2[i][j] * x[j] - a2[i][j] * y[j]);
+                prev = [a, b];
+                delay[i] = y;
+            }
+            frames[t - lag] = [delay[PAIRS - 1][2], delay[PAIRS - 1][3]];
+        }
+        for (i, pair) in bank.iter_mut().enumerate() {
+            let j = i / 2;
+            let k = i % 2 * 2;
+            for (ch, f) in pair.iter_mut().enumerate() {
+                f.z1 = z1[j][k + ch];
+                f.z2 = z2[j][k + ch];
+            }
+            if i < lag {
+                frames[n - 1 - i] = [delay[j][k], delay[j][k + 1]];
+            }
+            block(pair, &mut frames[n - i..]);
+        }
+    }
 }
 
 /// In-place iterative radix-2 FFT. `re.len()` must be a power of two.

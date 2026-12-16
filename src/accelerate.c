@@ -28,24 +28,3 @@ void hs_spectrum(const float samples[1024], const float window[1024],
     }
     vvlog10f(levels, peaks, &(int){64});
 }
-
-#ifdef __arm64__
-#include <arm_neon.h>
-
-// Convert eight interleaved float pixels with the same saturating,
-// truncating conversion as Rust's "as u8". Mask the corners in Rust.
-static inline uint8x8_t bytes(float32x4_t a, float32x4_t b) {
-    uint16x4_t lo = vqmovn_u32(vcvtq_u32_f32(vmulq_n_f32(a, 255)));
-    uint16x4_t hi = vqmovn_u32(vcvtq_u32_f32(vmulq_n_f32(b, 255)));
-    return vqmovn_u16(vcombine_u16(lo, hi));
-}
-
-void hs_pack(const float *src, uint8_t *dst, size_t groups) {
-    for (; groups; --groups, src += 24, dst += 32) {
-        float32x4x3_t a = vld3q_f32(src), b = vld3q_f32(src + 12);
-        uint8x8x4_t pixels = {{bytes(a.val[0], b.val[0]), bytes(a.val[1], b.val[1]),
-                               bytes(a.val[2], b.val[2]), vdup_n_u8(255)}};
-        vst4_u8(dst, pixels);
-    }
-}
-#endif
