@@ -1,6 +1,6 @@
 # Headspace
 
-Local macOS music player in the 2000 WMP Headspace skin. Apple silicon, macOS 14+, Rust 1.99.1 and Xcode Command Line Tools.
+Local macOS music player in the 2000 WMP Headspace skin. Apple silicon, macOS 14+, rustup and Xcode Command Line Tools.
 
 1. Run `./scripts/bundle.sh` to fetch the artwork, compile the release build and create `dist/Headspace.app`. Add `--install` to copy it to `~/Applications`.
 2. Open Headspace and press ⌘O to choose a folder, or drag music files onto the player. Space toggles playback. Left and right seek, and ⌘← and ⌘→ change tracks.
@@ -18,6 +18,8 @@ Headspace remembers the position when you pause, stop, change files or quit norm
 
 ## Development
 
+The bundle script installs a pinned nightly and its Rust sources with rustup on first use. It rebuilds the standard library for size. Direct Cargo builds and tests use Rust 1.100.1 and the prebuilt standard library. Use `./scripts/measure-bundle.sh` after packaging to verify the signature and inspect the [bundle measurements](docs/bundle-size.md).
+
 Run `./scripts/fetch-skin.sh` before the first direct Cargo build. The original Microsoft bitmaps download into the ignored `skin/` directory and are embedded at build time.
 
 ```sh
@@ -27,4 +29,4 @@ HEADSPACE_TEST_MUSIC=/path/to/test/tracks cargo test --release --locked plays_se
 HEADSPACE_TEST_BOOK=/path/to/book.m4b cargo test --release --locked chapter_seek_and_resume -- --ignored
 ```
 
-The ignored tests play through the default output at zero volume. Use non-silent files several seconds long and an M4B with at least three chapters. See [the tech stack](docs/tech-stack.md) for the rendering design and memory measurement.
+Run `./scripts/test-playback.sh` with FFmpeg installed to generate temporary fixtures and run the full suite. FFmpeg is only needed to generate test files. The two commands above that use your own files play through the default output at zero volume. Use non-silent files several seconds long and an M4B with at least three chapters. See [the tech stack](docs/tech-stack.md) for the rendering design and memory measurement.

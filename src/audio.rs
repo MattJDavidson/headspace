@@ -1,30 +1,82 @@
-//! Playback. A worker thread streams each file through symphonia, applies the
-//! equalizer and balance, and pushes PCM into Rune's `AudioOutput`, which follows
-//! default-device changes and reports what has actually been heard. Samples are
-//! copied for the visualizations in step with what reaches the speakers.
-
+//! A worker streams into a 120 ms Core Audio ring. The render callback
+//! never takes a lock. The UI and decoder serialize control operations.
 use crate::dsp::{Biquad, EQ_FREQS};
-use rune_core::Waker;
-use rune_media::{AudioEvent, AudioOutput, AudioOutputSpec, SampleFormat};
-use std::fs::File;
+use crate::task::Waker;
+use dispatch::{Queue, QueuePriority};
+use std::ffi::{CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
-use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
 
-/// Mono samples kept for the visualizations: enough to cover the output buffer
-/// at 96 kHz plus one analysis window.
-const TAP_LEN: usize = 1 << 14;
-/// Audio queued ahead of the speakers. Equalizer changes are heard after this.
-const BUFFER: Duration = Duration::from_millis(120);
+type Handle = *mut c_void;
+unsafe extern "C" {
+    fn hs_decoder(path: *const c_char, rate: &mut u32) -> Handle;
+    fn hs_decode(file: Handle, samples: *mut f32, frames: u32) -> i32;
+    fn ExtAudioFileSeek(file: Handle, frame: i64) -> i32;
+    fn ExtAudioFileDispose(file: Handle) -> i32;
+    fn hs_output(rate: u32) -> Handle;
+    fn hs_close(out: Handle);
+    fn hs_play(out: Handle, playing: bool) -> i32;
+    fn hs_flush(out: Handle);
+    fn hs_volume(out: Handle, volume: f32);
+    fn hs_heard(out: Handle) -> u64;
+    fn hs_push(out: Handle, samples: *const f32, frames: u32) -> u32;
+}
+
+struct Decoder(Handle);
+
+enum Stream {
+    System(Decoder),
+    Vorbis(Box<rustb_vorbis::Vorbis<'static>>),
+}
+
+impl Stream {
+    fn open(path: &Path) -> Result<(Self, u32), &'static str> {
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "Invalid path")?;
+        let mut rate = 0;
+        let file = unsafe { hs_decoder(name.as_ptr(), &mut rate) };
+        if !file.is_null() {
+            return Ok((Self::System(Decoder(file)), rate));
+        }
+        // Older systems have no Ogg AudioFile component.
+        let decoder = rustb_vorbis::Vorbis::open_filename(path).map_err(|_| "Unsupported audio file")?;
+        let rate = decoder.info().sample_rate;
+        if !(1..=768000).contains(&rate) {
+            return Err("Invalid sample rate");
+        }
+        Ok((Self::Vorbis(Box::new(decoder)), rate))
+    }
+
+    fn seek(&mut self, frame: i64) -> bool {
+        match self {
+            Self::System(d) => unsafe { ExtAudioFileSeek(d.0, frame) == 0 },
+            Self::Vorbis(d) => u32::try_from(frame).is_ok_and(|f| d.seek(f).is_ok()),
+        }
+    }
+
+    fn read(&mut self, samples: &mut [f32]) -> i32 {
+        match self {
+            Self::System(d) => unsafe { hs_decode(d.0, samples.as_mut_ptr(), (samples.len() / 2) as u32) },
+            Self::Vorbis(d) => {
+                let frames = d.get_samples_float_interleaved(2, samples);
+                if d.info().channels == 1 {
+                    for pair in samples[..frames * 2].as_chunks_mut::<2>().0 {
+                        pair[1] = pair[0];
+                    }
+                }
+                frames as i32
+            }
+        }
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe {
+            ExtAudioFileDispose(self.0);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -34,113 +86,117 @@ pub enum Status {
 }
 
 pub enum Event {
-    /// The current track played to its end.
     Ended,
     Error(String),
 }
 
 struct Output {
-    audio: AudioOutput,
+    handle: Handle,
     rate: u32,
-    channels: u16,
-}
-
-struct Tap {
-    buf: Vec<f32>,
-    /// Frames accepted by the output since its clock last reset.
+    base: f64,
+    // A mono history of queued and recently rendered frames for visualizations.
+    tap: Vec<f32>,
     written: u64,
 }
 
-pub struct Shared {
-    eq: [AtomicU32; 10],
-    eq_rev: AtomicU32,
-    balance: AtomicU32,
-    output: Mutex<Option<Output>>,
-    paused: AtomicBool,
-    tap: Mutex<Tap>,
-    /// Seconds into the track at which the output's clock last reset.
-    base: Mutex<f64>,
-    /// The generation whose worker reached the end of its file.
-    eof_generation: AtomicU64,
-    error: Mutex<Option<(u64, String)>>,
-    waker: Mutex<Option<Waker>>,
+// The AudioUnit and its ring have a stable address in C. Only one owner
+// can control them at a time, under Worker.state.
+unsafe impl Send for Output {}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        unsafe { hs_close(self.handle) }
+    }
 }
 
-impl Shared {
-    fn wake(&self) {
-        if let Some(w) = self.waker.lock().unwrap().as_ref() {
-            w();
-        }
+impl Output {
+    fn heard(&self) -> u64 {
+        unsafe { hs_heard(self.handle) }
     }
+
+    fn push(&mut self, samples: &[f32]) -> usize {
+        let count = unsafe { hs_push(self.handle, samples.as_ptr(), (samples.len() / 2) as u32) } as usize;
+        for frame in samples[..count * 2].as_chunks::<2>().0 {
+            let index = self.written as usize % self.tap.len();
+            self.tap[index] = (frame[0] + frame[1]) * 0.5;
+            self.written += 1;
+        }
+        count * 2
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Controls {
+    volume: f32,
+    balance: f32,
+    eq: [f32; 10],
+}
+
+struct Playback {
+    status: Status,
+    controls: Controls,
+    output: Option<Output>,
+    seek: Option<f64>,
+    event: Option<Event>,
 }
 
 struct Worker {
     path: PathBuf,
-    stop: AtomicBool,
-    // Keep the latest destination visible to the UI until the decoder has
-    // reset the output clock. Rapid skips can replace a seek still in flight.
-    seek: Mutex<Option<f64>>,
+    state: Mutex<Playback>,
+    wake: Option<Waker>,
 }
 
 pub struct Engine {
-    shared: Arc<Shared>,
     worker: Option<Arc<Worker>>,
     generation: u64,
     pub status: Status,
-    volume: f32,
+    controls: Controls,
+    wake: Option<Waker>,
 }
 
 impl Engine {
     pub fn new() -> Self {
         Self {
-            shared: Arc::new(Shared {
-                eq: Default::default(),
-                eq_rev: AtomicU32::new(0),
-                balance: AtomicU32::new(0f32.to_bits()),
-                output: Mutex::new(None),
-                paused: AtomicBool::new(false),
-                tap: Mutex::new(Tap { buf: vec![0.0; TAP_LEN], written: 0 }),
-                base: Mutex::new(0.0),
-                eof_generation: AtomicU64::new(0),
-                error: Mutex::new(None),
-                waker: Mutex::new(None),
-            }),
             worker: None,
             generation: 0,
             status: Status::Stopped,
-            volume: 0.8,
+            controls: Controls { volume: 0.8, ..Default::default() },
+            wake: None,
         }
     }
 
-    pub fn set_waker(&self, waker: Waker) {
-        *self.shared.waker.lock().unwrap() = Some(waker);
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.wake = Some(waker);
     }
 
-    fn halt_worker(&mut self) {
-        if let Some(w) = self.worker.take() {
-            w.stop.store(true, Relaxed);
-        }
-    }
-
-    /// Plays `path` from `start` seconds, replacing what was playing.
     pub fn open(&mut self, path: &Path, start: f64) {
-        self.halt_worker();
-        self.shared.paused.store(false, Relaxed);
+        self.stop();
         self.generation += 1;
-        let worker =
-            Arc::new(Worker { path: path.to_owned(), stop: AtomicBool::new(false), seek: Mutex::new(Some(start)) });
-        let job = Job {
-            generation: self.generation,
-            volume: self.volume,
-            shared: self.shared.clone(),
-            worker: worker.clone(),
-        };
-        std::thread::Builder::new()
-            .name("headspace-decode".into())
-            .spawn(move || job.run())
-            .expect("spawn decoder thread");
-        self.worker = Some(worker);
+        let worker = Arc::new(Worker {
+            path: path.to_owned(),
+            wake: self.wake,
+            state: Mutex::new(Playback {
+                status: Status::Playing,
+                controls: self.controls,
+                output: None,
+                seek: Some(start),
+                event: None,
+            }),
+        });
+        self.worker = Some(worker.clone());
         self.status = Status::Playing;
+        Queue::global(QueuePriority::High).exec_async(move || {
+            if let Err(msg) = worker.run() {
+                let mut state = worker.state.lock().unwrap();
+                if state.status != Status::Stopped {
+                    state.output = None;
+                    state.event = Some(Event::Error(msg.into()));
+                }
+            }
+            if let Some(wake) = &worker.wake {
+                wake();
+            }
+        });
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -151,427 +207,215 @@ impl Engine {
         self.generation
     }
 
-    fn with_output(&self, f: impl FnOnce(&AudioOutput)) {
-        if let Some(out) = self.shared.output.lock().unwrap().as_ref() {
-            f(&out.audio);
+    fn set_status(&mut self, status: Status) {
+        self.status = status;
+        if let Some(w) = &self.worker {
+            let mut state = w.state.lock().unwrap();
+            state.status = status;
+            if status == Status::Stopped {
+                state.output = None;
+            } else if state.seek.is_none()
+                && let Some(out) = &state.output
+                && unsafe { hs_play(out.handle, status == Status::Playing) } != 0
+            {
+                state.event = Some(Event::Error("Audio output unavailable".into()));
+            }
         }
     }
 
     pub fn pause(&mut self) {
         if self.status == Status::Playing {
-            self.shared.paused.store(true, Relaxed);
-            self.with_output(|o| o.pause());
-            self.status = Status::Paused;
+            self.set_status(Status::Paused);
         }
     }
 
     pub fn resume(&mut self) {
         if self.status == Status::Paused {
-            self.shared.paused.store(false, Relaxed);
-            self.with_output(|o| o.play());
-            self.status = Status::Playing;
+            self.set_status(Status::Playing);
         }
     }
 
     pub fn stop(&mut self) {
-        self.halt_worker();
-        self.with_output(|o| {
-            o.pause();
-            o.flush();
-        });
-        *self.shared.base.lock().unwrap() = 0.0;
-        self.status = Status::Stopped;
+        self.set_status(Status::Stopped);
+        self.worker = None;
     }
 
     pub fn seek(&mut self, secs: f64) {
         if let Some(w) = &self.worker {
-            *w.seek.lock().unwrap() = Some(secs.max(0.0));
+            let mut state = w.state.lock().unwrap();
+            state.seek = Some(secs.max(0.0));
         }
     }
 
-    /// Seconds heard of the current track.
     pub fn position(&self) -> f64 {
-        if self.status == Status::Stopped {
-            return 0.0;
+        let Some(w) = &self.worker else { return 0.0 };
+        let state = w.state.lock().unwrap();
+        if let Some(secs) = state.seek {
+            return secs;
         }
-        if let Some(w) = &self.worker
-            && let Some(target) = *w.seek.lock().unwrap()
-        {
-            return target;
-        }
-        let guard = self.shared.output.lock().unwrap();
-        let base = *self.shared.base.lock().unwrap();
-        match guard.as_ref() {
-            Some(out) => base + out.audio.heard_frames() as f64 / out.rate as f64,
-            None => base,
-        }
+        state.output.as_ref().map_or(0.0, |o| o.base + o.heard() as f64 / o.rate as f64)
     }
 
-    /// Fills `out` with the mono samples heard most recently. Returns the sample
-    /// rate, or None when nothing is playing.
-    pub fn heard_samples(&self, out: &mut [f32]) -> Option<u32> {
+    pub fn heard_samples(&self, samples: &mut [f32]) -> Option<u32> {
         if self.status != Status::Playing {
             return None;
         }
-        let (heard, rate) = {
-            let guard = self.shared.output.lock().unwrap();
-            let o = guard.as_ref()?;
-            (o.audio.heard_frames(), o.rate)
-        };
-        let tap = self.shared.tap.lock().unwrap();
-        let end = heard.min(tap.written);
-        let n = out.len() as u64;
-        for (i, s) in out.iter_mut().enumerate() {
-            let frame = (end + i as u64).checked_sub(n);
-            *s = match frame {
-                Some(f) if tap.written - f < TAP_LEN as u64 => tap.buf[(f % TAP_LEN as u64) as usize],
+        let state = self.worker.as_ref()?.state.lock().unwrap();
+        let out = state.output.as_ref()?;
+        let end = out.heard();
+        let n = samples.len() as u64;
+        for (i, s) in samples.iter_mut().enumerate() {
+            *s = match (end + i as u64).checked_sub(n) {
+                Some(f) if out.written - f <= out.tap.len() as u64 => out.tap[f as usize % out.tap.len()],
                 _ => 0.0,
             };
         }
-        Some(rate)
+        Some(out.rate)
     }
 
-    /// Track ends and errors since the last call.
-    pub fn events(&mut self) -> Vec<Event> {
-        let mut events = Vec::new();
-        if let Some((generation, msg)) = self.shared.error.lock().unwrap().take()
-            && generation == self.generation
-        {
-            self.status = Status::Stopped;
-            events.push(Event::Error(msg));
-        }
-        let mut ended = false;
-        self.with_output(|o| {
-            ended = o.take_events().iter().any(|e| matches!(e, AudioEvent::Ended));
-        });
-        if ended && self.status == Status::Playing && self.shared.eof_generation.load(Relaxed) == self.generation {
-            self.status = Status::Stopped;
-            events.push(Event::Ended);
-        }
-        events
+    pub fn events(&mut self) -> Option<Event> {
+        let event = self.worker.as_ref()?.state.lock().unwrap().event.take()?;
+        self.set_status(Status::Stopped);
+        Some(event)
     }
 
-    /// `level` is 0..=1; squared so the slider feels even to the ear.
+    fn update(&self) {
+        if let Some(w) = &self.worker {
+            let mut state = w.state.lock().unwrap();
+            state.controls = self.controls;
+            if let Some(out) = &state.output {
+                unsafe { hs_volume(out.handle, self.controls.volume) };
+            }
+        }
+    }
+
     pub fn set_volume(&mut self, level: f32) {
-        self.volume = level.clamp(0.0, 1.0) * level.clamp(0.0, 1.0);
-        let v = self.volume;
-        self.with_output(|o| o.set_volume(v));
+        self.controls.volume = level.clamp(0.0, 1.0).powi(2);
+        self.update();
     }
 
-    /// -1 is full left, 1 full right.
-    pub fn set_balance(&self, balance: f32) {
-        self.shared.balance.store(balance.clamp(-1.0, 1.0).to_bits(), Relaxed);
+    pub fn set_balance(&mut self, balance: f32) {
+        self.controls.balance = balance.clamp(-1.0, 1.0);
+        self.update();
     }
 
-    /// Gains in dB for the ten bands.
-    pub fn set_eq(&self, gains: &[f32; 10]) {
-        for (slot, g) in self.shared.eq.iter().zip(gains) {
-            slot.store(g.to_bits(), Relaxed);
-        }
-        self.shared.eq_rev.fetch_add(1, Relaxed);
+    pub fn set_eq(&mut self, gains: &[f32; 10]) {
+        self.controls.eq = *gains;
+        self.update();
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.halt_worker();
+        self.stop();
     }
 }
 
-/// Equalizer and balance for one stream.
+#[derive(Default)]
 struct Dsp {
-    channels: usize,
-    rate: u32,
-    eq_rev: u32,
-    filters: Vec<[Biquad; 10]>,
+    gains: [f32; 10],
+    filters: [[Biquad; 10]; 2],
 }
 
 impl Dsp {
-    fn new(rate: u32, channels: usize) -> Self {
-        Self { channels, rate, eq_rev: u32::MAX, filters: vec![[Biquad::default(); 10]; channels] }
-    }
-
-    fn reset(&mut self) {
-        self.filters.iter_mut().flatten().for_each(Biquad::reset);
-    }
-
-    fn process(&mut self, shared: &Shared, frames: &mut [f32]) {
-        let rev = shared.eq_rev.load(Relaxed);
-        if rev != self.eq_rev {
-            self.eq_rev = rev;
+    fn process(&mut self, controls: Controls, rate: u32, frames: &mut [f32]) {
+        if self.gains != controls.eq {
+            self.gains = controls.eq;
             for bank in &mut self.filters {
                 for (band, f) in bank.iter_mut().enumerate() {
-                    let gain = f32::from_bits(shared.eq[band].load(Relaxed));
-                    f.set_peaking(self.rate as f32, EQ_FREQS[band], gain);
+                    f.set_peaking(rate as f32, EQ_FREQS[band], self.gains[band]);
                 }
             }
         }
-        let any_eq = self.filters.first().is_some_and(|b| b.iter().any(|f| f.active));
-        let balance = f32::from_bits(shared.balance.load(Relaxed));
-        let gains = [(1.0 - balance).min(1.0), (1.0 + balance).min(1.0)];
-        for frame in frames.chunks_exact_mut(self.channels) {
+        let gains = [(1.0 - controls.balance).min(1.0), (1.0 + controls.balance).min(1.0)];
+        for frame in frames.as_chunks_mut::<2>().0 {
             for (c, s) in frame.iter_mut().enumerate() {
-                if any_eq {
-                    for f in self.filters[c].iter_mut().filter(|f| f.active) {
-                        *s = f.process(*s);
-                    }
+                for f in self.filters[c].iter_mut().filter(|f| f.active) {
+                    *s = f.process(*s);
                 }
-                if self.channels == 2 {
-                    *s *= gains[c];
-                }
-                *s = s.clamp(-1.0, 1.0);
+                *s = (*s * gains[c]).clamp(-1.0, 1.0);
             }
         }
     }
 }
 
-struct Job {
-    generation: u64,
-    volume: f32,
-    shared: Arc<Shared>,
-    worker: Arc<Worker>,
-}
-
-struct Stream {
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn symphonia::core::codecs::Decoder>,
-    track: u32,
-}
-
-fn open_stream(path: &Path) -> Result<Stream, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let options = FormatOptions { enable_gapless: true, ..Default::default() };
-    let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &options, &MetadataOptions::default())
-        .map_err(|e| format!("unsupported file: {e}"))?;
-    let format = probed.format;
-    let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or("no audio track")?;
-    let decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| format!("unsupported codec: {e}"))?;
-    Ok(Stream { track: track.id, format, decoder })
-}
-
-impl Job {
-    fn stopped(&self) -> bool {
-        self.worker.stop.load(Relaxed)
-    }
-
-    fn fail(&self, msg: String) {
-        if self.stopped() {
-            return;
+impl Worker {
+    fn run(&self) -> Result<(), &'static str> {
+        let (mut decoder, rate) = Stream::open(&self.path)?;
+        let handle = unsafe { hs_output(rate) };
+        if handle.is_null() {
+            return Err("Audio output unavailable");
         }
-        *self.shared.error.lock().unwrap() = Some((self.generation, msg));
-        self.shared.wake();
-    }
-
-    /// Reuses the open output when the format matches, otherwise opens a new one.
-    fn output_for(&self, rate: u32, channels: u16) -> Result<AudioOutput, String> {
-        let mut guard = self.shared.output.lock().unwrap();
-        if self.stopped() {
-            return Err("playback cancelled".into());
-        }
-        if let Some(out) = guard.as_ref().filter(|o| o.rate == rate && o.channels == channels) {
-            out.audio.pause();
-            out.audio.flush();
-            out.audio.take_events();
-            return Ok(out.audio.clone());
-        }
-        if let Some(old) = guard.take() {
-            old.audio.pause();
-            old.audio.flush();
-        }
-        let waker = self.shared.waker.lock().unwrap().clone();
-        let mut spec = AudioOutputSpec::new(SampleFormat::F32, rate, channels)
-            .buffer_duration(BUFFER)
-            .volume(self.volume)
-            .app_name("Headspace")
-            .stream_name("Music");
-        if let Some(w) = waker {
-            spec = spec.waker(w);
-        }
-        let audio = AudioOutput::open(spec).map_err(|e| format!("audio output: {e}"))?;
-        *guard = Some(Output { audio: audio.clone(), rate, channels });
-        Ok(audio)
-    }
-
-    fn reset_clock(&self, out: &AudioOutput, secs: f64) {
-        // Serialize with pause/stop and replacement workers. A seek while
-        // paused should refill the queue without restarting the speakers.
-        let _guard = self.shared.output.lock().unwrap();
-        if self.stopped() {
-            return;
-        }
-        out.flush();
-        *self.shared.base.lock().unwrap() = secs;
-        self.shared.tap.lock().unwrap().written = 0;
-        if !self.shared.paused.load(Relaxed) {
-            out.play();
-        }
-    }
-
-    /// Returns the number of interleaved samples accepted by the output.
-    fn push(&self, out: &AudioOutput, pending: &[f32], channels: usize) -> usize {
-        let guard = self.shared.output.lock().unwrap();
-        if self.stopped() || guard.is_none() {
-            return 0;
-        }
-        let Ok(frames) = out.push_f32(pending) else { return 0 };
-        let taken = frames * channels;
-        if taken > 0 {
-            let mut tap = self.shared.tap.lock().unwrap();
-            for frame in pending[..taken].chunks_exact(channels) {
-                let mono = frame.iter().sum::<f32>() / channels as f32;
-                let at = (tap.written % TAP_LEN as u64) as usize;
-                tap.buf[at] = mono;
-                tap.written += 1;
+        let out = Output { handle, rate, base: 0.0, tap: vec![0.0; rate as usize / 8 + 2048], written: 0 };
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.status == Status::Stopped {
+                return Ok(());
             }
+            unsafe {
+                hs_volume(handle, state.controls.volume);
+            }
+            state.output = Some(out);
         }
-        taken
-    }
-
-    fn run(self) {
-        let mut s = match open_stream(&self.worker.path) {
-            Ok(s) => s,
-            Err(e) => return self.fail(e),
-        };
-        let mut output: Option<(AudioOutput, usize)> = None;
-        let mut dsp: Option<Dsp> = None;
-        // Keep at most one decoded packet. This is a cursor into the conversion
-        // buffer, so partial writes never copy or shift the unplayed tail.
-        let mut offset = 0;
-        let mut samples: Option<SampleBuffer<f32>> = None;
-        // Frames still to drop after an accurate seek lands mid-packet.
-        let mut skip_until: Option<u64> = None;
-        // The newly opened stream starts at zero. Acknowledge its position
-        // only once the first packet has established the output clock.
-        let mut applied = Some(0.0);
-        // Seconds into the track where the output's clock starts counting.
-        let mut base = 0.0;
-        let mut at_end = false;
-
+        let mut dsp = Dsp::default();
+        let mut buf = [0.0; 2048];
+        let mut pending = &buf[..0];
+        let mut eof = false;
+        let mut fresh = true;
         loop {
-            if self.stopped() {
-                return;
-            }
-            let target = {
-                let mut pending = self.worker.seek.lock().unwrap();
-                if output.is_some() && applied.is_some() {
-                    if *pending == applied {
-                        *pending = None;
-                    }
-                    applied = None;
+            let mut state = self.state.lock().unwrap();
+            let status = state.status;
+            let controls = state.controls;
+            let target = state.seek;
+            let Some(out) = &mut state.output else { return Ok(()) };
+            if let Some(secs) = target {
+                // Leave the requested position visible during slow seeks.
+                // A newer request supersedes this one before we restart.
+                unsafe { hs_flush(handle) };
+                drop(state);
+                if (!fresh || secs != 0.0) && !decoder.seek((secs * rate as f64) as i64) {
+                    return Err("Seek failed");
                 }
-                *pending
-            };
-            if target != applied
-                && let Some(secs) = target
-            {
-                applied = target;
-                let to = SeekTo::Time { time: Time::from(secs), track_id: Some(s.track) };
-                match s.format.seek(SeekMode::Accurate, to) {
-                    Ok(seeked) => {
-                        s.decoder.reset();
-                        if let Some(d) = dsp.as_mut() {
-                            d.reset();
-                        }
-                        if let Some(buf) = &mut samples {
-                            buf.clear();
-                        }
-                        offset = 0;
-                        skip_until = Some(seeked.required_ts);
-                        at_end = false;
-                        self.shared.eof_generation.store(0, Relaxed);
-                        base = secs;
-                        if let Some((out, _)) = &output {
-                            self.reset_clock(out, secs);
-                        }
-                    }
-                    Err(e) => eprintln!("seek failed: {e}"),
-                }
-            }
-
-            if let (Some((out, channels)), Some(buf)) = (&output, &samples) {
-                let data = buf.samples();
-                if offset < data.len() {
-                    offset += self.push(out, &data[offset..], *channels);
-                }
-                if offset < data.len() || at_end {
-                    let idle = at_end || self.shared.paused.load(Relaxed);
-                    std::thread::sleep(Duration::from_millis(if idle { 60 } else { 15 }));
+                fresh = false;
+                dsp = Dsp::default();
+                pending = &[];
+                eof = false;
+                let mut state = self.state.lock().unwrap();
+                if state.seek != target {
                     continue;
                 }
-            }
-
-            let packet = match s.format.next_packet() {
-                Ok(p) => p,
-                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => match &output {
-                    Some((out, _)) => {
-                        let _guard = self.shared.output.lock().unwrap();
-                        if self.stopped() {
-                            return;
-                        }
-                        at_end = true;
-                        self.shared.eof_generation.store(self.generation, Relaxed);
-                        out.finish();
-                        continue;
-                    }
-                    None => return self.fail("the file holds no audio".into()),
-                },
-                Err(SymError::ResetRequired) => {
-                    s.decoder.reset();
-                    continue;
+                let Some(out) = &mut state.output else { return Ok(()) };
+                out.written = 0;
+                out.base = secs;
+                state.seek = None;
+                if state.status == Status::Playing && unsafe { hs_play(handle, true) } != 0 {
+                    return Err("Audio output unavailable");
                 }
-                Err(e) => return self.fail(format!("read error: {e}")),
-            };
-            if packet.track_id() != s.track {
                 continue;
             }
-            let decoded = match s.decoder.decode(&packet) {
-                Ok(d) => d,
-                Err(SymError::DecodeError(_)) => continue,
-                Err(e) => return self.fail(format!("decode error: {e}")),
-            };
-            let spec = *decoded.spec();
-            let channels = spec.channels.count();
-            if channels == 0 {
+            if !pending.is_empty() {
+                pending = &pending[out.push(pending)..];
+            }
+            if eof && status == Status::Playing && out.heard() == out.written {
+                if out.written == 0 && out.base == 0.0 {
+                    return Err("Empty audio file");
+                }
+                state.event = Some(Event::Ended);
+                return Ok(());
+            }
+            drop(state);
+            if !pending.is_empty() || eof {
+                std::thread::sleep(Duration::from_millis(if status == Status::Paused { 40 } else { 10 }));
                 continue;
             }
-            offset = 0;
-            if let Some(until) = skip_until {
-                let ts = packet.ts();
-                if ts + decoded.frames() as u64 <= until {
-                    continue;
-                }
-                skip_until = None;
-                offset = until.saturating_sub(ts) as usize * channels;
+            let frames = decoder.read(&mut buf);
+            if frames < 0 {
+                return Err("Audio decode failed");
             }
-            let buf = match samples.as_mut() {
-                Some(b) if b.capacity() >= decoded.capacity() * channels => b,
-                _ => samples.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
-            };
-            buf.copy_interleaved_ref(decoded);
-
-            if output.as_ref().is_none_or(|(_, c)| *c != channels) || dsp.as_ref().is_none_or(|d| d.rate != spec.rate) {
-                let out = match self.output_for(spec.rate, channels as u16) {
-                    Ok(o) => o,
-                    Err(e) => return self.fail(e),
-                };
-                self.reset_clock(&out, base);
-                if self.stopped() {
-                    return;
-                }
-                dsp = Some(Dsp::new(spec.rate, channels));
-                output = Some((out, channels));
-            }
-            if let Some(d) = dsp.as_mut() {
-                d.process(&self.shared, &mut buf.samples_mut()[offset..]);
-            }
+            eof = frames == 0;
+            let samples = &mut buf[..frames as usize * 2];
+            dsp.process(controls, rate, samples);
+            pending = samples;
         }
     }
 }
@@ -581,18 +425,68 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    #[test]
+    fn balance_and_eq_apply_before_the_visualization_tap() {
+        let mut dsp = Dsp::default();
+        let mut c = Controls { balance: -1.0, ..Controls::default() };
+        let mut stereo = [0.25, 0.25];
+        dsp.process(c, 44100, &mut stereo);
+        assert_eq!(stereo, [0.25, 0.0]);
+        c.balance = 1.0;
+        c.eq[5] = 9.0;
+        stereo = [0.25, 0.25];
+        dsp.process(c, 44100, &mut stereo);
+        assert_eq!(stereo[0], 0.0);
+        assert!(stereo[1] > 0.25);
+    }
+
+    #[test]
+    #[ignore = "generated by scripts/test-playback.sh"]
+    fn every_fixture_seeks_and_decodes_through_eof() {
+        let dir = PathBuf::from(std::env::var_os("HEADSPACE_FIXTURES").unwrap()).join("music");
+        let mut files = crate::library::Files::open(&dir).unwrap();
+        let mut count = 0;
+        while let Some(file) = files.next_audio() {
+            let track = crate::library::read_track(file);
+            assert!((track.secs - 12.0).abs() < 0.1, "{track:?}");
+            let (mut decoder, rate) = Stream::open(file).unwrap();
+            let test = |decoder: &mut Stream| {
+                let mut buf = [0.; 2048];
+                assert!(decoder.read(&mut buf) > 0);
+                assert!(decoder.seek(11 * rate as i64), "seek {file:?}");
+                let mut total = 0;
+                loop {
+                    let n = decoder.read(&mut buf);
+                    assert!(n >= 0, "decode {file:?}");
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    assert!(total < 2 * rate as i32, "too many samples: {file:?}");
+                }
+                assert!((total as f32 / rate as f32 - 1.).abs() < 0.15, "{file:?}: {total} frames");
+            };
+            test(&mut decoder);
+            if file.extension().unwrap() == "ogg" {
+                let vorbis = rustb_vorbis::Vorbis::open_filename(file).unwrap();
+                test(&mut Stream::Vorbis(Box::new(vorbis)));
+            }
+            count += 1;
+        }
+        assert_eq!(count, crate::library::EXTENSIONS.len() + 1);
+    }
+
     /// Plays real files through the default output at volume 0. Run with
     /// `HEADSPACE_TEST_MUSIC=<dir> cargo test -- --ignored`.
     #[test]
     #[ignore]
     fn plays_seeks_and_ends_on_the_real_output() {
         let dir = PathBuf::from(std::env::var("HEADSPACE_TEST_MUSIC").expect("HEADSPACE_TEST_MUSIC"));
-        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(&dir)
-            .into_iter()
-            .filter_map(Result::ok)
-            .map(|e| e.path().to_owned())
-            .filter(|p| crate::library::is_audio(p))
-            .collect();
+        let mut files = Vec::new();
+        let mut walk = crate::library::Files::open(&dir).unwrap();
+        while let Some(path) = walk.next_audio() {
+            files.push(path.to_owned());
+        }
         files.sort();
         assert!(!files.is_empty());
 
@@ -604,10 +498,8 @@ mod tests {
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(1200) {
                 std::thread::sleep(Duration::from_millis(50));
-                for e in engine.events() {
-                    if let Event::Error(msg) = e {
-                        panic!("{}: {msg}", file.display());
-                    }
+                if let Some(Event::Error(msg)) = engine.events() {
+                    panic!("{}: {msg}", file.display());
                 }
             }
             let pos = engine.position();

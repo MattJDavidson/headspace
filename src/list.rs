@@ -1,7 +1,7 @@
 //! What the playlist drawer lists: the queue, the whole library, albums, or one album,
 //! narrowed by whatever was typed.
 
-use crate::library::Track;
+use crate::library::{Track, lowercase};
 use std::borrow::Cow;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -47,7 +47,7 @@ pub fn clock(secs: f64) -> String {
 }
 
 fn matches(t: &Track, needle: &str) -> bool {
-    needle.is_empty() || [&t.title, &t.artist, &t.album].iter().any(|f| f.to_lowercase().contains(needle))
+    needle.is_empty() || [&t.title, &t.artist, &t.album].iter().any(|f| lowercase(f).contains(needle))
 }
 
 impl List {
@@ -73,7 +73,7 @@ impl List {
     }
 
     pub fn rebuild(&mut self, library: &[Track], queue: &[usize]) {
-        let needle = self.search.to_lowercase();
+        let needle = lowercase(&self.search);
         self.rows = match &self.mode {
             Mode::Queue => queue
                 .iter()
@@ -91,7 +91,7 @@ impl List {
                 let mut albums = Vec::new();
                 let mut first = 0;
                 for group in library.chunk_by(|a, b| a.artist == b.artist && a.album == b.album) {
-                    if needle.is_empty() || group[0].album_key().to_lowercase().contains(&needle) {
+                    if needle.is_empty() || lowercase(&group[0].album_key()).contains(&needle) {
                         albums.push(Row::Album { first, count: group.len() });
                     }
                     first += group.len();

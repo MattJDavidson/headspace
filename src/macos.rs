@@ -4,17 +4,45 @@
 use crate::config::Config;
 use crate::layout;
 use crate::list::Mode;
+use crate::media::MediaKey;
 use crate::player::State;
 use crate::{chapters, list, view, viz};
-use rune_core::{Key, KeyEvent, Mods};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 thread_local! {
     static PLAYER: RefCell<State> = RefCell::new(State::new(Config::load()));
+}
+
+#[derive(PartialEq)]
+pub enum Key {
+    Left,
+    Right,
+    Down,
+    Up,
+    Enter,
+    Escape,
+    Backspace,
+    Text(String),
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn hs_remote(code: u32, position: f64) {
+    let key = match code {
+        0 => MediaKey::Play,
+        1 => MediaKey::Pause,
+        2 => MediaKey::PlayPause,
+        3 => MediaKey::Next,
+        4 => MediaKey::Previous,
+        5 => MediaKey::Stop,
+        6 if position.is_finite() => MediaKey::Seek(position),
+        7 => MediaKey::Skip(10.0),
+        8 => MediaKey::Skip(-10.0),
+        _ => return,
+    };
+    PLAYER.with_borrow_mut(|s| s.media_key(key));
 }
 
 pub enum Phase {
@@ -68,7 +96,7 @@ extern "C" fn hs_start() {
         let name = CString::new(name).unwrap();
         unsafe { hs_add_preset(name.as_ptr()) }
     }
-    PLAYER.with_borrow_mut(|s| s.setup(Arc::new(|| unsafe { hs_wake() })));
+    PLAYER.with_borrow_mut(|s| s.setup(|| unsafe { hs_wake() }));
 }
 
 #[unsafe(no_mangle)]
@@ -191,8 +219,7 @@ extern "C" fn hs_key(code: u16, text: *const c_char, cmd: bool, ctrl: bool) -> b
         _ if text.is_null() => return false,
         _ => Key::Text(unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()),
     };
-    let ev = KeyEvent { key, mods: Mods { cmd, ctrl, ..Mods::NONE } };
-    PLAYER.with_borrow_mut(|s| s.key(&ev))
+    PLAYER.with_borrow_mut(|s| s.key(key, cmd, ctrl))
 }
 
 #[unsafe(no_mangle)]

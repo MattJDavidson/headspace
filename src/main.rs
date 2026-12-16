@@ -11,6 +11,7 @@ mod macos;
 mod media;
 mod player;
 mod skin;
+mod task;
 mod view;
 mod viz;
 
