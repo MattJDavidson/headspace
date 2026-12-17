@@ -4,7 +4,7 @@ Local macOS music player in the 2000 WMP Headspace skin. Apple silicon, macOS 14
 
 <p align="center"><img src="docs/headspace.png" width="760" alt="Headspace playing a track with the Bars visualization, with the equalizer drawer open on the left and the playlist drawer open on the right"></p>
 
-> **The skin artwork is not in this repository**, apart from the screenshot above. It is © 2000 Microsoft. On the first build, `./scripts/fetch-skin.sh` downloads `Headspace.wmz` from an archive mirror, unpacks its bitmaps into the ignored `skin/` directory, and the build embeds them in the app. `./scripts/bundle.sh` runs it for you. Build the app for your own use and do not redistribute it.
+> **The skin artwork is not covered by the MIT licence.** It is © 2000 Microsoft, including its appearance in the screenshot above, and the skin files are not in this repository. `./scripts/bundle.sh` runs `./scripts/fetch-skin.sh` when `skin/` is missing. For direct Cargo builds, run the fetch script first. It downloads `Headspace.wmz` from an archive mirror and unpacks its bitmaps into the ignored `skin/` directory, and the build embeds them in the app. Build the app for your own use and do not redistribute it.
 
 1. Run `./scripts/bundle.sh` to fetch the artwork, compile the release build and create `dist/Headspace.app`. Add `--install` to copy it to `~/Applications`.
 2. Open Headspace and press ⌘O to choose a folder, or drag music files onto the player. Space toggles playback. Left and right seek, and ⌘← and ⌘→ change tracks.
@@ -22,20 +22,20 @@ Headspace remembers the position when you pause, stop, change files or quit norm
 
 ## Performance
 
-Measured on an Apple M4 running macOS 27.2.1, playing a muted MP3 with the drawers closed.
+Measured on an Apple M4 running macOS 27.2.1. Playback figures use a muted MP3 with the drawers closed.
 
 | | Headspace now | Earlier build |
 | --- | ---: | ---: |
 | Signed app size | 446 KB | 4.9 MB at `2c883a9` |
-| Memory while playing (Bars) | 11.8 MB, 12.5 MB peak | about 96 MB at `a9753e8` |
-| Memory when idle | 9.8 MB | 13.8 MB at `2c883a9` |
+| Memory while playing (Bars) | 11.8 MB, 12.5 MB peak | 17.7 MB at `2c883a9` |
+| Memory when idle | 9.8 MB | 13.9 MB at `2c883a9` |
 | CPU, animated visualizations | 2.1% of one core at 30 fps | 3.5% at 25 fps at `2c883a9` |
 | CPU, visualization off | 1.1% of one core | 1.8% at `2c883a9` |
 | Rescan 1,200 unchanged files | 1.1 ms | 2.2 ms at `2c883a9` |
-| Scan 1,200 new files | 175 ms | 261 ms at `2c883a9` |
-| Launch to first frame | 59 ms | |
+| Scan 1,200 uncached files | 175 ms | 261 ms at `2c883a9` |
+| Launch to first window flush (populated cache) | 59 ms | 55 ms at `2c883a9` |
 
-Memory is the macOS physical footprint and CPU is a percentage of one core. The current live CPU figures are single runs per preset. See [combined performance measurements](docs/performance.md) for method, tradeoffs and reproduction commands, and the [runtime](docs/runtime-speed.md), [memory](docs/memory-usage.md) and [bundle size](docs/bundle-size.md) reports for each optimization pass.
+Memory is the macOS physical footprint and CPU is a percentage of one core. The current live CPU figures are single runs per preset. The first build used about 96 MB while playing, as recorded in [the tech stack](docs/tech-stack.md). See [combined performance measurements](docs/performance.md) for method, tradeoffs and reproduction commands, and the [runtime](docs/runtime-speed.md), [memory](docs/memory-usage.md) and [bundle size](docs/bundle-size.md) reports for each optimization pass.
 
 ## Development
 
@@ -54,4 +54,4 @@ Run `./scripts/test-playback.sh` with FFmpeg installed to generate temporary fix
 
 ## License
 
-The code is MIT licensed. See [LICENSE](LICENSE). The licence does not cover the Microsoft skin artwork downloaded at build time.
+The code is MIT licensed. See [LICENSE](LICENSE). The licence does not cover the Microsoft skin artwork, whether downloaded at build time or shown in the screenshot.
