@@ -2,6 +2,10 @@
 
 Local macOS music player in the 2000 WMP Headspace skin. Apple silicon, macOS 14+, rustup and Xcode Command Line Tools.
 
+<p align="center"><img src="docs/headspace.png" width="760" alt="Headspace playing a track with the Bars visualization, with the equalizer drawer open on the left and the playlist drawer open on the right"></p>
+
+> **The skin artwork is not in this repository**, apart from the screenshot above. It is © 2000 Microsoft. On the first build, `./scripts/fetch-skin.sh` downloads `Headspace.wmz` from an archive mirror, unpacks its bitmaps into the ignored `skin/` directory, and the build embeds them in the app. `./scripts/bundle.sh` runs it for you. Build the app for your own use and do not redistribute it.
+
 1. Run `./scripts/bundle.sh` to fetch the artwork, compile the release build and create `dist/Headspace.app`. Add `--install` to copy it to `~/Applications`.
 2. Open Headspace and press ⌘O to choose a folder, or drag music files onto the player. Space toggles playback. Left and right seek, and ⌘← and ⌘→ change tracks.
 3. Right-click the skin to rescan, change visualization or select a window size. Settings and the tag cache live in `~/Library/Application Support/Headspace/`.
@@ -15,6 +19,23 @@ Drag a DRM-free `.m4b` audiobook onto the player or include it in your music fol
 - **Playback → Resume** lists up to ten unfinished local files, including music. Reopening a file also resumes it automatically. **Start Over** jumps to the beginning. Both commands are also available by right-clicking the skin.
 
 Headspace remembers the position when you pause, stop, change files or quit normally. Finishing a file clears its position. Positions are stored locally by file path, so moving or renaming a file breaks the link.
+
+## Performance
+
+Measured on an Apple M4 running macOS 27.2.1, playing a muted MP3 with the drawers closed.
+
+| | Headspace now | Earlier build |
+| --- | ---: | ---: |
+| Signed app size | 446 KB | 4.9 MB at `2c883a9` |
+| Memory while playing (Bars) | 11.8 MB, 12.5 MB peak | about 96 MB at `a9753e8` |
+| Memory when idle | 9.8 MB | 13.8 MB at `2c883a9` |
+| CPU, animated visualizations | 2.1% of one core at 30 fps | 3.5% at 25 fps at `2c883a9` |
+| CPU, visualization off | 1.1% of one core | 1.8% at `2c883a9` |
+| Rescan 1,200 unchanged files | 1.1 ms | 2.2 ms at `2c883a9` |
+| Scan 1,200 new files | 175 ms | 261 ms at `2c883a9` |
+| Launch to first frame | 59 ms | |
+
+Memory is the macOS physical footprint and CPU is a percentage of one core. The current live CPU figures are single runs per preset. See [combined performance measurements](docs/performance.md) for method, tradeoffs and reproduction commands, and the [runtime](docs/runtime-speed.md), [memory](docs/memory-usage.md) and [bundle size](docs/bundle-size.md) reports for each optimization pass.
 
 ## Development
 
@@ -30,3 +51,7 @@ HEADSPACE_TEST_BOOK=/path/to/book.m4b cargo test --release --locked chapter_seek
 ```
 
 Run `./scripts/test-playback.sh` with FFmpeg installed to generate temporary fixtures and run the full suite. FFmpeg is only needed to generate test files. The two commands above that use your own files play through the default output at zero volume. Use non-silent files several seconds long and an M4B with at least three chapters. See [the tech stack](docs/tech-stack.md) for the rendering design and memory measurement.
+
+## License
+
+The code is MIT licensed. See [LICENSE](LICENSE). The licence does not cover the Microsoft skin artwork downloaded at build time.
