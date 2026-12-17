@@ -1,5 +1,7 @@
 # Headspace runtime measurements
 
+> Historical measurements for `9bd13bf`. The [combined build](performance.md) has different dependencies, compiler settings and results. To reproduce the numbers below, use the revision named here.
+
 On an Apple M4 the four animated presets averaged **3.49% → 2.78% of one core** while submitting **25.07 → 29.79 fps**. This is a 20% CPU reduction. Six individual workloads exceeded 10×. The thread profiles below show how much time still goes to audio output and the main thread.
 
 Compared with the first pass, ten-band EQ throughput rose from 167 to 539 Msamples/s. Scope went from 19.93 to 6.21 µs and Tunnel from 46.68 to 17.02 µs. The tables use the original player as the baseline throughout.

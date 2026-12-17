@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import plistlib
 from pathlib import Path
 import shutil
 import statistics
@@ -68,6 +69,7 @@ def build(revision):
             (shutil.copytree if (ROOT / name).is_dir() else shutil.copy2)(ROOT / name, SRC / name)
     if not (SRC / "skin").exists():
         (SRC / "skin").symlink_to(ROOT / "skin")
+    native = (SRC / "src/audio.c").exists()
     # Compile the same probes inside private modules in both trees.
     for name in ("audio.rs", "dsp.rs", "main.rs", "window.m"):
         path = SRC / "src" / name
@@ -75,11 +77,13 @@ def build(revision):
         if name == "window.m":
             assert "[window makeKeyAndOrderFront:nil];" in code
             code = code.replace("NSApplicationActivationPolicyRegular", "NSApplicationActivationPolicyAccessory")
-            if "hs_connect_media();" in code:
+            if "[CATransaction flush];" in code:
+                connect = "setupRemoteCommands();" if native else "hs_connect_media();"
+                assert connect in code
                 code = code.replace("[window makeKeyAndOrderFront:nil];", "[window orderBack:nil];")
                 code = code.replace("[CATransaction flush];",
                                     '[CATransaction flush]; if (!strcmp(getenv("BENCH"), "startup")) bench_start();')
-                code = code.replace("hs_connect_media();", "hs_connect_media(); bench_start();")
+                code = code.replace(connect, connect + " bench_start();")
             else:
                 code = code.replace("[window makeKeyAndOrderFront:nil];",
                                     "[window orderBack:nil]; [window displayIfNeeded]; [CATransaction flush]; bench_start();")
@@ -90,11 +94,15 @@ def build(revision):
                                 "tickTime += CACurrentMediaTime() - t0;")
             code = code.replace("CALayer *layer = player.parts[index];",
                                 "frames += index == ScreenLayer; CALayer *layer = player.parts[index];")
-        if name == "audio.rs":
+        if name == "audio.rs" and native:
+            for wait in ("drop(self.ready.wait(", "drop(self.ready.wait_timeout("):
+                assert code.count(wait) == 1
+                code = code.replace(wait, "crate::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); " + wait)
+        elif name == "audio.rs":
             wait = "std::thread::sleep(Duration::from_millis(if idle" if "if idle { 60 }" in code else "self.worker.wait("
             assert code.count(wait) == 1
             code = code.replace(wait, "crate::WAITS.fetch_add(1, Relaxed); " + wait)
-        probe = (HERE / name).read_text()
+        probe = (HERE / ("native.rs" if native and name == "audio.rs" else name)).read_text()
         if name == "window.m" and "hs_free_pixels" in code:
             probe = probe.replace("270, 59);", "270, 59, false);")
         if "IOSurfaceCreate(" in code:
@@ -112,10 +120,26 @@ def build(revision):
     code = entry.read_text().replace("fn main() {", 'fn main() { assert!(std::env::var_os("BENCH").is_some());')
     if "pub painted:" in (SRC / "src/player.rs").read_text():
         code = code.replace("// FORCE_FULL", "s.painted = None;")
+    if native:
+        code = code.replace("let rx = library::spawn_scan", """
+        static MAIN: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+        MAIN.get_or_init(std::thread::current);
+        let rx = library::spawn_scan""").replace("Arc::new(|| {})", "|| MAIN.get().unwrap().unpark()")
+        code = code.replace("rx.into_iter().find(|msg| !matches!(msg, ScanMsg::Progress(_))).unwrap()",
+                            """let start = Instant::now();
+        loop {
+            if let Some(msg) = rx.take() {
+                if !matches!(msg, ScanMsg::Progress(_)) { break msg }
+            }
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::park_timeout(std::time::Duration::from_secs(30));
+        }""")
+        code = code.replace("library::save_cache(&root, &s.library)",
+                            'library::write_cache(&config::data_dir().join("library.json"), &root, &s.library)')
     entry.write_text(code)
     mac = SRC / "src/macos.rs"
     mac.write_text(mac.read_text().replace("static PLAYER:", "pub static PLAYER:"))
-    for module, item in (("chapters", "read"), ("library", "save_cache")):
+    for module, item in (("chapters", "read"), ("library", "write_cache" if native else "save_cache")):
         path = SRC / f"src/{module}.rs"
         path.write_text(path.read_text().replace(f"\nfn {item}(", f"\npub fn {item}("))
     # git archive can restore an older mtime than the cached build script.
@@ -126,6 +150,9 @@ def build(revision):
 def launch(mode, preset=0, bundle=SRC / "dist/Headspace.app"):
     (DATA / "config.json").write_text(json.dumps(dict(volume=0, viz=preset, music_dir=str(LIB))))
     env = dict(os.environ, HOME=str(HOME), BENCH=mode)
+    # Direct launches bypass Launch Services. Honor the bundle's own heap policy.
+    with (bundle / "Contents/Info.plist").open("rb") as plist:
+        env.update(plistlib.load(plist).get("LSEnvironment", {}))
     start = time.perf_counter()
     with subprocess.Popen([bundle / "Contents/MacOS/Headspace"],
                           env=env, stdout=subprocess.PIPE, text=True) as app:
@@ -138,9 +165,23 @@ def launch(mode, preset=0, bundle=SRC / "dist/Headspace.app"):
 
 def verify():
     """Compare retained layers, library data and all six presets including transitions."""
-    for name in ("layers", "library.json"):
-        if (WORK / "before" / name).read_bytes() != (WORK / "after" / name).read_bytes():
-            raise ValueError(f"{name} differs")
+    if (WORK / "before/layers").read_bytes() != (WORK / "after/layers").read_bytes():
+        raise ValueError("layers differ")
+    # Foundation escapes slashes and writes object keys in a different order.
+    # Preserve exact order and fields. For changed durations, compare the
+    # new reader to the 12 s source, since Lofty overestimates ADTS here.
+    before, after = [json.loads((WORK / side / "library.json").read_text()) for side in ("before", "after")]
+    max_seconds = 0.0
+    if len(before["tracks"]) != len(after["tracks"]):
+        raise ValueError("track count differs")
+    for a, b in zip(before["tracks"], after["tracks"]):
+        old, new = a.pop("secs"), b.pop("secs")
+        max_seconds = max(max_seconds, abs(old - new))
+        if old != new and not abs(new - 12) < 0.1:
+            raise ValueError(f"unexpected duration for {b['path']}: {new}")
+    if before != after:
+        raise ValueError("library metadata or order differs")
+    print(f"Max library duration delta {max_seconds:.5f}s", flush=True)
     size = 216 * 159 * 4
     peak = 0
     with (WORK / "before/pixels").open("rb") as ref, (WORK / "after/pixels").open("rb") as new:

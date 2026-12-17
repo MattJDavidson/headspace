@@ -1,10 +1,56 @@
 //! The original Headspace bitmaps, decoded with their colour keys applied.
 //! Run scripts/fetch-skin.sh before building.
 
-macro_rules! bmp {
-    ($name:literal) => {
-        Bitmap::new(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".rgba")))
-    };
+include!(concat!(env!("OUT_DIR"), "/skin.rs"));
+
+#[link(name = "compression")]
+unsafe extern "C" {
+    fn compression_decode_buffer(
+        dst: *mut u8,
+        capacity: usize,
+        src: *const u8,
+        len: usize,
+        scratch: *mut u8,
+        algorithm: u32,
+    ) -> usize;
+}
+
+fn pixels() -> &'static [u8] {
+    static PIXELS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PIXELS.get_or_init(|| {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/skin.lzma"));
+        let mut data = vec![0; PIXEL_BYTES];
+        // COMPRESSION_LZMA. Both buffers are valid for the synchronous decode.
+        let count = unsafe {
+            compression_decode_buffer(
+                data.as_mut_ptr(),
+                data.len(),
+                bytes.as_ptr(),
+                bytes.len(),
+                std::ptr::null_mut(),
+                0x306,
+            )
+        };
+        assert_eq!(count, PIXEL_BYTES);
+        for &(start, end, stride, green) in FILTERS {
+            let pixels = &mut data[start..end];
+            for i in stride..pixels.len() {
+                pixels[i] = pixels[i].wrapping_add(pixels[i - stride]);
+            }
+            if green {
+                for p in pixels.as_chunks_mut::<4>().0 {
+                    p[0] = p[0].wrapping_add(p[1]);
+                    p[2] = p[2].wrapping_add(p[1]);
+                }
+            }
+        }
+        data
+    })
+}
+
+#[test]
+fn all_skin_pixels_and_hit_maps_round_trip() {
+    assert!(pixels() == include_bytes!(concat!(env!("OUT_DIR"), "/skin.rgba")));
 }
 
 #[derive(Clone, Copy)]
@@ -15,13 +61,6 @@ pub struct Bitmap {
 }
 
 impl Bitmap {
-    fn new(bytes: &'static [u8]) -> Self {
-        let w = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-        let h = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        assert_eq!(bytes.len(), 8 + 4 * w * h);
-        Self { pixels: &bytes[8..], w, h }
-    }
-
     fn index(self, x: f32, y: f32) -> Option<usize> {
         (x >= 0.0 && y >= 0.0 && x < self.w as f32 && y < self.h as f32).then(|| (y as usize * self.w + x as usize) * 4)
     }
@@ -97,7 +136,7 @@ pub struct Skin {
 }
 
 macro_rules! button {
-    ($n:literal, $h:literal, $d:literal) => {
+    ($n:tt, $h:tt, $d:tt) => {
         Button { normal: bmp!($n), hover: bmp!($h), down: bmp!($d) }
     };
 }

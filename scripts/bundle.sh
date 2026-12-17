@@ -3,22 +3,26 @@
 set -eu
 cd "$(dirname "$0")/.."
 [ -d skin ] || ./scripts/fetch-skin.sh
-MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release
+# Rebuild std with the same panic strategy as the app. This removes the
+# backtrace printer and unwinder, keeping bounds checks in place.
+toolchain=nightly-2026-11-17
+if ! rustup run "$toolchain" rustc -V >/dev/null 2>&1; then
+  rustup toolchain install "$toolchain" --profile minimal --component rust-src
+elif ! test -d "$(rustup run "$toolchain" rustc --print sysroot)/lib/rustlib/src/rust/library"; then
+  rustup component add --toolchain "$toolchain" rust-src
+fi
+export MACOSX_DEPLOYMENT_TARGET=14.0
+export RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no -Clink-arg=-Wl,-dead_strip,-objc_stubs_small"
+# Keep loop vectorization in the player while limiting code duplication.
+# Pass this LLVM option only to the final crate on the pinned toolchain.
+rustup run "$toolchain" cargo rustc --release --locked --target aarch64-apple-darwin \
+  -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size -- -Cllvm-args=-inline-threshold=30
 app=dist/Headspace.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/headspace "$app/Contents/MacOS/Headspace"
+cp target/aarch64-apple-darwin/release/headspace "$app/Contents/MacOS/Headspace"
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-python3 scripts/make-icon.py skin/head.bmp "$work/head.png"
-mkdir "$work/Headspace.iconset"
-for size in 16 32 128 256 512; do
-  sips -z $size $size "$work/head.png" --out "$work/Headspace.iconset/icon_${size}x${size}.png" >/dev/null
-  double=$((size * 2))
-  sips -z $double $double "$work/head.png" --out "$work/Headspace.iconset/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$work/Headspace.iconset" -o "$app/Contents/Resources/Headspace.icns"
+python3 scripts/make-icon.py skin/head.bmp "$app/Contents/Resources/Headspace.icns"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

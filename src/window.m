@@ -2,6 +2,7 @@
 // callbacks. No window-sized backing image is allocated by the player.
 #import <AppKit/AppKit.h>
 #import <IOSurface/IOSurface.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
@@ -28,7 +29,7 @@ enum {
 enum { Down, Move, Up };
 enum { NoAction, Minimize, Quit, Drag, ListMenu, Folder };
 
-extern void hs_start(void), hs_connect_media(void), hs_directory(void), hs_save(void);
+extern void hs_start(void), hs_directory(void), hs_save(void);
 extern Options hs_options(void);
 extern bool hs_playback_menus(void *, void *);
 extern double hs_tick(bool);
@@ -75,6 +76,46 @@ void hs_add_preset(const char *name) {
 
 void hs_add_item(void *menu, const char *label, const char *identifier, bool checked) {
     [player add:@(label) to:(__bridge NSMenu *)menu id:@(identifier) checked:checked];
+}
+
+extern void hs_remote(uint32_t key, double position);
+
+static void setupRemoteCommands(void) {
+    MPRemoteCommandCenter *c = MPRemoteCommandCenter.sharedCommandCenter;
+    c.skipForwardCommand.preferredIntervals = @[@10];
+    c.skipBackwardCommand.preferredIntervals = @[@10];
+    NSArray *commands = @[c.playCommand, c.pauseCommand, c.togglePlayPauseCommand, c.nextTrackCommand,
+                          c.previousTrackCommand, c.stopCommand, c.changePlaybackPositionCommand,
+                          c.skipForwardCommand, c.skipBackwardCommand];
+    [commands enumerateObjectsUsingBlock:^(MPRemoteCommand *command, NSUInteger index, BOOL *stop) {
+        (void)stop;
+        command.enabled = YES;
+        [command addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+            double position = index == 6 ? [(MPChangePlaybackPositionCommandEvent *)event positionTime] : 0;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                hs_remote((uint32_t)index, position);
+                [player tick:YES];
+            });
+            return MPRemoteCommandHandlerStatusSuccess;
+        }];
+    }];
+}
+
+void hs_track(const char *title, const char *artist, const char *album, float duration) {
+    MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo = @{
+        MPMediaItemPropertyTitle: @(title), MPMediaItemPropertyArtist: @(artist),
+        MPMediaItemPropertyAlbumTitle: @(album), MPMediaItemPropertyPlaybackDuration: @(duration)
+    };
+}
+
+void hs_playback(bool playing, bool stopped, double position) {
+    MPNowPlayingInfoCenter *center = MPNowPlayingInfoCenter.defaultCenter;
+    NSMutableDictionary *info = center.nowPlayingInfo.mutableCopy;
+    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(position);
+    info[MPNowPlayingInfoPropertyPlaybackRate] = @(playing ? 1.0 : 0.0);
+    center.nowPlayingInfo = info;
+    center.playbackState = playing ? MPNowPlayingPlaybackStatePlaying :
+                           stopped ? MPNowPlayingPlaybackStateStopped : MPNowPlayingPlaybackStatePaused;
 }
 
 void hs_wake(void) {
@@ -598,7 +639,7 @@ void hs_run(float width, float height, double x, double y, float duration) {
         playback.delegate = player;
         [bar addItemWithTitle:playback.title action:nil keyEquivalent:@""].submenu = playback;
         NSApp.mainMenu = bar;
-        hs_connect_media();
+        setupRemoteCommands();
     }
     [NSApp run];
 }

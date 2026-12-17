@@ -1,5 +1,7 @@
 # Headspace physical memory on macOS
 
+> Historical measurements for `1fa8f9d`. The [combined build](performance.md) has different dependencies, compiler settings and results. To reproduce the numbers below, use the revision named here.
+
 **The packaged app used 8.83 MB idle and 9.91–10.24 MB six seconds after Play.** Across five formats the reduction at that point was 42.7–44.2%. The highest playback peak fell from 18,187,248 to 10,912,704 bytes. All MB here use 1,000,000 bytes.
 
 The proposed tenfold reduction to 2 MB did not hold up on this machine. A C program linked only to Core Audio and libSystem used **2,982,536 bytes** just running a silent device callback. A transparent AppKit window with the normal event loop used **7,046,032 bytes**. With media commands, Now Playing, a real output AudioUnit and no player, skin or decoder, the reference window used **8,586,152 bytes**. Headspace playing MP3 used 1,441,792 bytes more. These are measured reference points for the tested APIs. They cannot establish a universal lower bound across operating systems, hardware, or every possible architecture.

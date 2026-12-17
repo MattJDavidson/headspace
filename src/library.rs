@@ -1,24 +1,19 @@
 //! Finds audio files under the music folder and reads their tags, reusing a
 //! cache so later launches only re-read files that changed.
 
-use crate::config::{data_dir, write_atomic};
-use lofty::config::ParseOptions;
-use lofty::prelude::*;
-use lofty::probe::Probe;
-use rune_core::Waker;
-use serde::de::{Deserializer, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize};
+use crate::config::{data_dir, filename};
+use crate::task::{Task, Waker};
+use dispatch::{Queue, QueuePriority};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
 use std::time::UNIX_EPOCH;
 
 pub const EXTENSIONS: &[&str] = &["mp3", "flac", "m4a", "m4b", "mp4", "aac", "wav", "aif", "aiff", "ogg", "oga", "caf"];
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub path: PathBuf,
     pub title: String,
@@ -52,60 +47,84 @@ pub enum ScanMsg {
     Done(Vec<Track>),
 }
 
-#[derive(Serialize, Deserialize)]
-struct Cache<P, T> {
-    root: P,
-    tracks: T,
+unsafe extern "C" {
+    fn hs_load_cache(path: *const c_char, root: *const c_char, tracks: *mut c_void);
+    fn hs_save_cache(path: *const c_char, root: *const c_char, tracks: *const c_void, count: usize);
+    fn hs_cache_row(
+        file: *mut c_void,
+        path: *const c_char,
+        title: *const c_char,
+        artist: *const c_char,
+        album: *const c_char,
+        disc: u32,
+        number: u32,
+        secs: f32,
+        mtime: u64,
+    ) -> bool;
 }
 
-// Coalesce repeated strings while reading. Waiting until the whole JSON
-// array is decoded would still allocate two strings per track at peak.
-struct CachedTracks(Vec<Track>);
-
-impl<'de> Deserialize<'de> for CachedTracks {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Tracks;
-
-        impl<'de> Visitor<'de> for Tracks {
-            type Value = CachedTracks;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("an array of cached tracks")
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<CachedTracks, A::Error> {
-                let mut tracks = Vec::new();
-                while let Some(mut track) = seq.next_element::<Track>()? {
-                    if let Some(previous) = tracks.last() {
-                        track.share_tags(previous);
-                    }
-                    tracks.push(track);
-                }
-                Ok(CachedTracks(tracks))
-            }
-        }
-
-        deserializer.deserialize_seq(Tracks)
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hs_cached(
+    tracks: *mut c_void,
+    path: *const c_char,
+    title: *const c_char,
+    artist: *const c_char,
+    album: *const c_char,
+    disc: u32,
+    number: u32,
+    secs: f32,
+    mtime: u64,
+) {
+    let text = |s| unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned();
+    let tracks = unsafe { &mut *tracks.cast::<Vec<Track>>() };
+    let mut row = Track {
+        path: text(path).into(),
+        title: text(title),
+        artist: unsafe { CStr::from_ptr(artist) }.to_string_lossy().into(),
+        album: unsafe { CStr::from_ptr(album) }.to_string_lossy().into(),
+        disc,
+        number,
+        secs,
+        mtime,
+    };
+    if let Some(previous) = tracks.last() {
+        row.share_tags(previous);
     }
+    tracks.push(row);
 }
 
-fn cache_path() -> PathBuf {
-    data_dir().join("library.json")
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hs_write_track(file: *mut c_void, tracks: *const c_void, index: usize) -> bool {
+    // hs_save_cache calls once for each index in the borrowed slice.
+    let t = unsafe { &*tracks.cast::<Track>().add(index) };
+    let text = |s: &str| CString::new(s).unwrap_or_default();
+    unsafe {
+        hs_cache_row(
+            file,
+            filename(&t.path).as_ptr(),
+            text(&t.title).as_ptr(),
+            text(&t.artist).as_ptr(),
+            text(&t.album).as_ptr(),
+            t.disc,
+            t.number,
+            t.secs,
+            t.mtime,
+        )
+    }
 }
 
 pub fn load_cache(root: &Path) -> Vec<Track> {
-    std::fs::read(cache_path())
-        .ok()
-        .and_then(|file| serde_json::from_slice::<Cache<PathBuf, CachedTracks>>(&file).ok())
-        .filter(|c| c.root == root)
-        .map(|c| c.tracks.0)
-        .unwrap_or_default()
+    read_cache(&data_dir().join("library.json"), root)
 }
 
-fn save_cache(root: &Path, tracks: &[Track]) {
-    if let Err(e) = write_atomic(&cache_path(), &Cache { root, tracks }, 256 * tracks.len()) {
-        eprintln!("could not save library cache: {e}");
-    }
+fn read_cache(path: &Path, root: &Path) -> Vec<Track> {
+    let mut tracks = Vec::new();
+    unsafe { hs_load_cache(filename(path).as_ptr(), filename(root).as_ptr(), (&raw mut tracks).cast()) };
+    tracks
+}
+
+fn write_cache(path: &Path, root: &Path, tracks: &[Track]) {
+    unsafe { hs_save_cache(filename(path).as_ptr(), filename(root).as_ptr(), tracks.as_ptr().cast(), tracks.len()) };
 }
 
 pub fn is_audio(path: &Path) -> bool {
@@ -120,79 +139,133 @@ fn mtime(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-// Lofty seeks back to headers and skips forward one frame at a time
-// (especially ADTS). BufReader::seek discards the buffer on *every* seek.
-// Track the logical position so nearby seeks can use seek_relative instead.
-struct TagReader {
-    file: BufReader<File>,
-    pos: u64,
+unsafe extern "C" {
+    fn hs_walk(root: *const c_char) -> *mut c_void;
+    fn hs_next_file(walk: *mut c_void, modified: &mut u64) -> *const c_char;
+    fn hs_end_walk(walk: *mut c_void);
+    fn hs_read_tags(path: *const c_char, track: *mut c_void) -> bool;
+    fn hs_vorbis_art(text: *const u8, len: usize, pixels: *mut u8, w: usize, h: usize) -> bool;
+    fn hs_art(path: *const c_char, pixels: *mut u8, w: usize, h: usize) -> bool;
 }
 
-impl Read for TagReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.file.read(buf)?;
-        self.pos += n as u64;
-        Ok(n)
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hs_tags(
+    track: *mut c_void,
+    title: *const c_char,
+    artist: *const c_char,
+    album: *const c_char,
+    disc: u32,
+    number: u32,
+    secs: f64,
+) {
+    // hs_read_tags borrows this Track and keeps the C strings alive.
+    let t = unsafe { &mut *track.cast::<Track>() };
+    let set = |value: *const c_char| {
+        if value.is_null() {
+            return None;
+        }
+        let text = unsafe { CStr::from_ptr(value) }.to_string_lossy();
+        (!text.trim().is_empty()).then_some(text)
+    };
+    if let Some(text) = set(title) {
+        t.title = text.trim().to_owned();
+    }
+    if let Some(text) = set(artist) {
+        t.artist = text.trim().into();
+    }
+    if let Some(text) = set(album) {
+        t.album = text.trim().into();
+    }
+    t.number = number;
+    t.disc = disc;
+    if secs.is_finite() && secs > 0.0 {
+        t.secs = secs as f32;
     }
 }
 
-impl Seek for TagReader {
-    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let dest = match from {
-            SeekFrom::Start(pos) => Some(pos),
-            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
-            SeekFrom::End(_) => None,
-        };
-        if let Some(pos) = dest
-            && let Ok(delta) = i64::try_from(pos as i128 - self.pos as i128)
-        {
-            self.file.seek_relative(delta)?;
-            self.pos = pos;
-        } else {
-            self.pos = self.file.seek(from)?;
+fn is_ogg(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ogg") || e.eq_ignore_ascii_case("oga"))
+}
+
+fn vorbis_tags(t: &mut Track) {
+    if let Ok(mut decoder) = rustb_vorbis::Vorbis::open_filename(&t.path) {
+        t.secs = decoder.stream_length_in_seconds();
+        for (key, value) in decoder.comment_tags() {
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            let number = || value.split('/').next().unwrap_or_default().parse().unwrap_or(0);
+            match key.to_ascii_uppercase().as_str() {
+                "TITLE" => t.title = value.into(),
+                "ALBUM" => t.album = value.into(),
+                "ARTIST" => t.artist = value.into(),
+                "TRACKNUMBER" => t.number = number(),
+                "DISCNUMBER" => t.disc = number(),
+                _ => {}
+            }
         }
-        Ok(self.pos)
     }
 }
 
 pub fn read_track(path: &Path) -> Track {
-    read_at(path, mtime(path))
+    let mut track = untagged(path, mtime(path));
+    read_tags(&mut track);
+    track
 }
 
-fn read_at(path: &Path, modified: u64) -> Track {
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut track = Track {
+fn untagged(path: &Path, modified: u64) -> Track {
+    Track {
         path: path.to_owned(),
-        title: stem,
+        title: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
         artist: "Unknown Artist".into(),
         album: path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into()).unwrap_or_default(),
         disc: 0,
         number: 0,
         secs: 0.0,
         mtime: modified,
-    };
-    if let Some(kind) = lofty::file::FileType::from_path(path)
-        && let Ok(source) = File::open(path)
-        && let Ok(file) = Probe::with_file_type(TagReader { file: BufReader::new(source), pos: 0 }, kind)
-            .options(ParseOptions::new().read_cover_art(false))
-            .read()
-    {
-        track.secs = file.properties().duration().as_secs_f32();
-        if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
-            if let Some(v) = tag.title().filter(|s| !s.trim().is_empty()) {
-                track.title = v.trim().to_owned();
-            }
-            if let Some(v) = tag.artist().filter(|s| !s.trim().is_empty()) {
-                track.artist = v.trim().into();
-            }
-            if let Some(v) = tag.album().filter(|s| !s.trim().is_empty()) {
-                track.album = v.trim().into();
-            }
-            track.disc = tag.disk().unwrap_or(0);
-            track.number = tag.track().unwrap_or(0);
-        }
     }
-    track
+}
+
+fn read_tags(track: &mut Track) {
+    if let Ok(file) = CString::new(track.path.as_os_str().as_encoded_bytes())
+        && !unsafe { hs_read_tags(file.as_ptr(), (&raw mut *track).cast()) }
+        && is_ogg(&track.path)
+    {
+        vorbis_tags(track);
+    }
+}
+
+// Keep traversal order for stable sort ties. At most eight readers work
+// on disjoint slices. Small scans avoid dispatch overhead entirely.
+fn parse_batch(tracks: &mut [Track]) {
+    if tracks.len() < 16 {
+        tracks.iter_mut().for_each(read_tags);
+    } else {
+        let chunk_size = tracks.len().div_ceil(8);
+        let mut chunks: Vec<_> = tracks.chunks_mut(chunk_size).collect();
+        Queue::global(QueuePriority::Default).for_each(&mut chunks, |chunk| chunk.iter_mut().for_each(read_tags));
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hs_string(result: *mut c_void, text: *const c_char) {
+    if !text.is_null() {
+        let value = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+        unsafe { &mut *result.cast::<String>() }.push_str(&value);
+    }
+}
+
+pub fn lowercase(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    unsafe extern "C" {
+        fn hs_lowercase(bytes: *const u8, len: usize, result: *mut c_void);
+    }
+    let mut result = String::with_capacity(text.len());
+    unsafe { hs_lowercase(text.as_ptr(), text.len(), (&raw mut result).cast()) };
+    result
 }
 
 pub fn sort(tracks: &mut [Track]) {
@@ -211,9 +284,8 @@ pub fn sort(tracks: &mut [Track]) {
         };
         tracks.sort_by_cached_key(|t| (key(&t.artist), key(&t.album), t.disc, t.number, key(&t.title)));
     } else {
-        tracks.sort_by_cached_key(|t| {
-            (t.artist.to_lowercase(), t.album.to_lowercase(), t.disc, t.number, t.title.to_lowercase())
-        });
+        tracks
+            .sort_by_cached_key(|t| (lowercase(&t.artist), lowercase(&t.album), t.disc, t.number, lowercase(&t.title)));
     }
     for i in 1..tracks.len() {
         let (before, after) = tracks.split_at_mut(i);
@@ -221,87 +293,104 @@ pub fn sort(tracks: &mut [Track]) {
     }
 }
 
-// Parse only cache misses, in bounded batches. Joining in traversal order
-// keeps the stable sort's tie-breaking and limits work after cancellation.
-fn parse_batch(pending: &mut Vec<(PathBuf, u64)>, tracks: &mut Vec<Track>) {
-    if pending.is_empty() {
-        return;
+pub struct Files(*mut c_void);
+
+impl Files {
+    pub fn open(root: &Path) -> Option<Self> {
+        let name = CString::new(root.as_os_str().as_bytes()).ok()?;
+        let walk = unsafe { hs_walk(name.as_ptr()) };
+        (!walk.is_null()).then(|| Self(walk))
     }
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(8);
-    let parse = |batch: &[(PathBuf, u64)]| batch.iter().map(|(p, mtime)| read_at(p, *mtime)).collect::<Vec<_>>();
-    if pending.len() < 16 || workers == 1 {
-        tracks.extend(parse(pending));
-    } else {
-        std::thread::scope(|scope| {
-            let jobs: Vec<_> = pending
-                .chunks(pending.len().div_ceil(workers))
-                .map(|chunk| scope.spawn(move || parse(chunk)))
-                .collect();
-            for job in jobs {
-                tracks.extend(job.join().unwrap());
+
+    #[cfg(test)]
+    pub fn next_audio(&mut self) -> Option<&Path> {
+        self.next_entry().map(|(path, _)| path)
+    }
+
+    fn next_entry(&mut self) -> Option<(&Path, u64)> {
+        let mut modified = 0;
+        loop {
+            let name = unsafe { hs_next_file(self.0, &mut modified) };
+            if name.is_null() {
+                return None;
             }
-        });
+            // The mutable borrow prevents advancing or closing the walk
+            // while any path still refers to the traversal buffer.
+            let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+            let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
+            if is_audio(path) {
+                return Some((path, modified));
+            }
+        }
     }
-    pending.clear();
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        unsafe { hs_end_walk(self.0) }
+    }
 }
 
 /// Scans `root` on a background thread.
-pub fn spawn_scan(root: PathBuf, cached: Arc<Vec<Track>>, wake: Waker) -> Receiver<ScanMsg> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
+pub fn spawn_scan(root: PathBuf, cached: Arc<Vec<Track>>, wake: Waker) -> Task<ScanMsg> {
+    scan_into(root, cached, wake, data_dir().join("library.json"))
+}
+
+fn scan_into(root: PathBuf, cached: Arc<Vec<Track>>, wake: Waker, cache: PathBuf) -> Task<ScanMsg> {
+    Task::start(Some(wake), move |send| {
         // Most scans find no changes. Retain references until a new library
         // is actually needed, avoiding a second owned copy on warm launches.
-        // Directory paths come from the same walk on both scans. Compare
-        // their exact bytes, avoiding component normalization on each hit.
         let mut known: HashMap<_, _> = cached.iter().map(|t| (t.path.as_os_str(), t)).collect();
         let mut unchanged = Vec::new();
         let mut tracks = Vec::new();
-        let mut pending = Vec::new();
-        for entry in walkdir::WalkDir::new(&root).follow_links(true) {
-            let Ok(entry) = entry else { continue };
-            let path = entry.path();
-            if !entry.file_type().is_file() || !is_audio(path) {
-                continue;
-            }
-            let modified = mtime(path);
+        let mut parsed = 0;
+        let mut files = Files::open(&root);
+        while let Some((path, modified)) = files.as_mut().and_then(Files::next_entry) {
             match known.remove(path.as_os_str()) {
                 Some(t) if t.mtime == modified => unchanged.push(t),
-                _ => pending.push((entry.into_path(), modified)),
+                _ => tracks.push(untagged(path, modified)),
             }
-            let count = unchanged.len() + tracks.len() + pending.len();
-            if count % 200 == 0 {
-                parse_batch(&mut pending, &mut tracks);
-                if tx.send(ScanMsg::Progress(count)).is_err() {
+            let count = unchanged.len() + tracks.len();
+            if count.is_multiple_of(200) {
+                parse_batch(&mut tracks[parsed..]);
+                parsed = tracks.len();
+                if !send(ScanMsg::Progress(count)) {
                     return;
                 }
-                wake();
             }
         }
-        parse_batch(&mut pending, &mut tracks);
+        parse_batch(&mut tracks[parsed..]);
         if tracks.is_empty() && known.is_empty() && unchanged.len() == cached.len() {
-            let _ = tx.send(ScanMsg::Unchanged);
-            wake();
+            send(ScanMsg::Unchanged);
             return;
         }
         drop(known);
         tracks.extend(unchanged.into_iter().cloned());
         drop(cached);
         sort(&mut tracks);
-        save_cache(&root, &tracks);
-        let _ = tx.send(ScanMsg::Done(tracks));
-        wake();
-    });
-    rx
+        if let Some(dir) = cache.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        write_cache(&cache, &root, &tracks);
+        send(ScanMsg::Done(tracks));
+    })
 }
 
 /// Embedded artwork, or a cover image beside the file.
 pub fn cover_art(path: &Path, w: usize, h: usize) -> Option<Vec<u8>> {
-    if let Ok(file) = lofty::read_from_path(path)
-        && let Some(tag) = file.primary_tag().or_else(|| file.first_tag())
-        && let Some(pic) = tag.pictures().first()
-        && let Some(cover) = crate::macos::thumbnail(pic.data(), w, h)
-    {
-        return Some(cover);
+    if let Ok(file) = CString::new(path.as_os_str().as_encoded_bytes()) {
+        let mut pixels = vec![0; w * h * 4];
+        if unsafe { hs_art(file.as_ptr(), pixels.as_mut_ptr(), w, h) } {
+            return Some(pixels);
+        }
+        if is_ogg(path)
+            && let Ok(decoder) = rustb_vorbis::Vorbis::open_filename(path)
+            && let Some((_, text)) =
+                decoder.comment_tags().find(|(k, _)| k.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE"))
+            && unsafe { hs_vorbis_art(text.as_ptr(), text.len(), pixels.as_mut_ptr(), w, h) }
+        {
+            return Some(pixels);
+        }
     }
     let dir = path.parent()?;
     for name in ["cover", "folder", "front", "Cover", "Folder", "Front"] {
@@ -347,32 +436,97 @@ mod tests {
     }
 
     #[test]
-    fn buffered_tag_reader_tracks_relative_and_absolute_position() {
-        let data = include_bytes!("../skin/head.bmp");
-        let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/skin/head.bmp")).unwrap();
-        let mut reader = TagReader { file: BufReader::with_capacity(64, file), pos: 0 };
-        for (seek, pos) in [
-            (SeekFrom::Start(12), 12),
-            (SeekFrom::Current(-3), 13),
-            (SeekFrom::Start(512), 512),
-            (SeekFrom::End(-4), data.len() - 4),
-        ] {
-            assert_eq!(reader.seek(seek).unwrap(), pos as u64);
-            let mut bytes = [0; 4];
-            reader.read_exact(&mut bytes).unwrap();
-            assert_eq!(bytes, data[pos..pos + 4]);
-            assert_eq!(reader.stream_position().unwrap(), (pos + 4) as u64);
+    fn adjacent_tags_are_shared_after_sort_and_cache_reload() {
+        let file = std::env::temp_dir().join(format!("hs-tags-{}.json", std::process::id()));
+        let root = Path::new("album");
+        let mut tracks = [untagged(&root.join("b.mp3"), 0), untagged(&root.join("a.mp3"), 0)];
+        sort(&mut tracks);
+        write_cache(&file, root, &tracks);
+        let loaded = read_cache(&file, root);
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(loaded, tracks);
+        for rows in [tracks.as_slice(), loaded.as_slice()] {
+            assert!(Arc::ptr_eq(&rows[0].artist, &rows[1].artist));
+            assert!(Arc::ptr_eq(&rows[0].album, &rows[1].album));
         }
     }
 
     #[test]
-    fn adjacent_tags_are_shared_without_changing_cache_data() {
-        let tracks = [read_track(Path::new("album/a.mp3")), read_track(Path::new("album/b.mp3"))];
-        let json = serde_json::to_vec(&tracks).unwrap();
-        let CachedTracks(loaded) = serde_json::from_slice(&json).unwrap();
-        assert!(Arc::ptr_eq(&loaded[0].artist, &loaded[1].artist));
-        assert!(Arc::ptr_eq(&loaded[0].album, &loaded[1].album));
-        assert_eq!(json, serde_json::to_vec(&loaded).unwrap());
+    fn scan_follows_links_skips_cycles_and_reuses_unchanged_cache() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, Instant};
+        let base = std::env::temp_dir().join(format!("hs-scan-{}", std::process::id()));
+        let root = base.join("music");
+        let cache = base.join("library.json");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(base.join("books")).unwrap();
+        symlink("../books", root.join("linked")).unwrap();
+        symlink("../music", base.join("books/cycle")).unwrap();
+        fs::write(base.join("books/book.M4B"), []).unwrap();
+        fs::write(root.join("ignored.txt"), []).unwrap();
+        let scan = |cached| {
+            let task = scan_into(root.clone(), Arc::new(cached), || {}, cache.clone());
+            let start = Instant::now();
+            loop {
+                if let Some(msg) = task.take() {
+                    break msg;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let ScanMsg::Done(tracks) = scan(Vec::new()) else { panic!("no scan result") };
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].path, root.join("linked/book.M4B"));
+        assert_eq!(read_cache(&cache, &root), tracks);
+        fs::remove_file(&cache).unwrap();
+        assert!(matches!(scan(tracks), ScanMsg::Unchanged));
+        assert!(!cache.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn unicode_and_cache_round_trip() {
+        assert_eq!(lowercase("Été Καφές"), "été καφές");
+        let root = Path::new("/Library/Músiç");
+        let tracks = vec![Track {
+            path: root.join("a/b.m4a"),
+            title: "β \"test\"".into(),
+            album: "三".into(),
+            artist: "Z".into(),
+            number: 12,
+            disc: 3,
+            secs: 15.125,
+            mtime: 1_798_888_888,
+        }];
+        let file = std::env::temp_dir().join(format!("hs-library-{}.json", std::process::id()));
+        write_cache(&file, root, &tracks);
+        assert_eq!(read_cache(&file, root), tracks);
+        assert!(read_cache(&file, Path::new("/wrong")).is_empty());
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    #[ignore = "generated by scripts/test-playback.sh"]
+    fn fixture_tags_and_artwork() {
+        let root = PathBuf::from(std::env::var_os("HEADSPACE_FIXTURES").unwrap());
+        for file in ["art/cover.flac", "art/cover.mp3", "art/cover.m4a", "music/m4b.m4b", "music/ogg.ogg"] {
+            let path = root.join(file);
+            let mut track = read_track(&path);
+            assert_eq!((track.disc, track.number), (2, 4), "{file}");
+            assert_eq!(track.title, "Chapter test");
+            assert_eq!(&*track.artist, "Headspace");
+            assert_eq!(&*track.album, "Test Album");
+            if is_ogg(&path) {
+                track.title.clear();
+                vorbis_tags(&mut track);
+                assert_eq!(track.title, "Chapter test");
+                assert!((track.secs - 12.0).abs() < 0.1);
+            } else if file.starts_with("art/") {
+                assert!(cover_art(&path, 216, 159).is_some(), "{file}");
+            }
+        }
     }
 
     #[test]

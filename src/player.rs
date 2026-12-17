@@ -11,11 +11,11 @@ use crate::list::{List, Mode, Row};
 use crate::macos::{Action, Phase};
 use crate::media;
 use crate::skin::Skin;
+use crate::task::{Task, Waker};
 use crate::viz::{self, Viz};
-use rune_core::{Key, KeyEvent, MediaKey, Waker};
+use crate::{macos::Key, media::MediaKey};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
 
 // Event handlers also need a current timestamp after an arbitrarily long
 // idle period, when the window has no timer running.
@@ -44,7 +44,7 @@ pub struct State {
     save_due: Option<f64>,
     pub engine: Engine,
     pub library: Arc<Vec<Track>>,
-    scan: Option<Receiver<ScanMsg>>,
+    scan: Option<Task<ScanMsg>>,
     pub scanning: Option<usize>,
     pub queue: Vec<usize>,
     /// Position in `queue`.
@@ -58,7 +58,7 @@ pub struct State {
     pub seek_preview: Option<f32>,
     pub position: f64,
     pub chapters: Vec<Chapter>,
-    chapter_rx: Option<Receiver<Vec<Chapter>>>,
+    chapter_task: Option<Task<Vec<Chapter>>>,
     pub viz: Viz,
     pub screen_dirty: bool,
     pub seek_dirty: bool,
@@ -68,7 +68,7 @@ pub struct State {
     viz_dirty: bool,
     pub notice: Option<Notice>,
     waker: Option<Waker>,
-    covers: Option<Receiver<Option<Vec<u8>>>>,
+    covers: Option<Task<Option<Vec<u8>>>>,
     wheel: f32,
     media: Option<media::Media>,
 }
@@ -102,7 +102,7 @@ impl State {
             seek_preview: None,
             position: 0.0,
             chapters: Vec::new(),
-            chapter_rx: None,
+            chapter_task: None,
             screen_dirty: true,
             seek_dirty: true,
             viz,
@@ -122,13 +122,10 @@ impl State {
     }
 
     pub fn setup(&mut self, waker: Waker) {
-        self.engine.set_waker(waker.clone());
+        self.engine.set_waker(waker);
+        self.media = Some(media::Media);
         self.waker = Some(waker);
         self.rescan();
-    }
-
-    pub fn connect_media(&mut self) {
-        self.media = self.waker.clone().and_then(media::Media::new);
     }
 
     pub fn scale(&self) -> f32 {
@@ -195,7 +192,7 @@ impl State {
     // Library.
 
     pub fn rescan(&mut self) {
-        let (Some(dir), Some(waker)) = (self.cfg.music_dir.clone(), self.waker.clone()) else { return };
+        let (Some(dir), Some(waker)) = (self.cfg.music_dir.clone(), self.waker) else { return };
         self.scanning = Some(0);
         self.scan = Some(library::spawn_scan(dir, self.library.clone(), waker));
         self.hint();
@@ -272,7 +269,7 @@ impl State {
         self.position = start;
         self.engine.open(&track.path, self.position);
         self.chapters = Vec::new();
-        self.chapter_rx = chapters::load(track, self.waker.clone());
+        self.chapter_task = chapters::load(track, self.waker);
         self.notice =
             Some(Notice { title: track.title.clone(), detail: track.artist.to_string(), until: now() + NOTICE_SECS });
         if let Some(m) = self.media.as_mut() {
@@ -285,8 +282,7 @@ impl State {
         }
     }
 
-    // Each request owns its receiver. Switching tracks or presets drops the
-    // old receiver so a late image can never replace the new track's art.
+    // Replacing the task discards any late result from the previous track.
     fn load_cover(&mut self) {
         self.covers = None;
         self.viz_dirty = true;
@@ -296,18 +292,10 @@ impl State {
         }
         let Some(track) = self.current_track() else { return };
         let path = track.path.clone();
-        let (tx, rx) = channel();
-        let waker = self.waker.clone();
         let screen = self.skin.screen;
-        std::thread::spawn(move || {
-            let cover = library::cover_art(&path, screen.w, screen.h);
-            if tx.send(cover).is_ok()
-                && let Some(w) = waker
-            {
-                w();
-            }
-        });
-        self.covers = Some(rx);
+        self.covers = Some(Task::start(self.waker, move |send| {
+            send(library::cover_art(&path, screen.w, screen.h));
+        }));
     }
 
     fn set_viz(&mut self, preset: usize) {
@@ -395,7 +383,7 @@ impl State {
         self.engine.stop();
         self.position = 0.0;
         self.chapters = Vec::new();
-        self.chapter_rx = None;
+        self.chapter_task = None;
         self.load_cover();
         self.sync_media();
     }
@@ -654,6 +642,14 @@ impl State {
     pub fn menu(&mut self, id: &str) {
         match id {
             "rescan" => self.rescan(),
+            "scale:1" | "scale:1.5" | "scale:2" => {
+                self.cfg.scale = match id {
+                    "scale:1" => 1.0,
+                    "scale:1.5" => 1.5,
+                    _ => 2.0,
+                };
+                self.changed_settings();
+            }
             "restart" => self.seek_to(0.0),
             "top" => {
                 self.cfg.always_on_top = !self.cfg.always_on_top;
@@ -668,10 +664,7 @@ impl State {
                 self.list.rebuild(&self.library, &self.queue);
             }
             _ => {
-                if let Some(v) = id.strip_prefix("scale:").and_then(|v| v.parse().ok()) {
-                    self.cfg.scale = v;
-                    self.changed_settings();
-                } else if let Some(i) = id.strip_prefix("viz:").and_then(|v| v.parse().ok()) {
+                if let Some(i) = id.strip_prefix("viz:").and_then(|v| v.parse().ok()) {
                     self.set_viz(i);
                 } else if let Some((generation, index)) = id.strip_prefix("chapter:").and_then(|v| v.split_once(':'))
                     && generation.parse().ok() == Some(self.engine.generation())
@@ -687,7 +680,7 @@ impl State {
         }
     }
 
-    fn media_key(&mut self, key: MediaKey) {
+    pub fn media_key(&mut self, key: MediaKey) {
         match key {
             MediaKey::PlayPause => self.toggle_play(),
             MediaKey::Play => self.play(),
@@ -695,24 +688,21 @@ impl State {
             MediaKey::Next => self.next(),
             MediaKey::Previous => self.prev(),
             MediaKey::Stop => self.stop(),
-            MediaKey::FastForward => self.seek_to(self.position + 10.0),
-            MediaKey::Rewind => self.seek_to(self.position - 10.0),
-            _ => {}
+            MediaKey::Seek(secs) => self.seek_to(secs),
+            MediaKey::Skip(delta) => self.seek_to(self.position + delta),
         }
     }
 
-    pub fn key(&mut self, ev: &KeyEvent) -> bool {
+    pub fn key(&mut self, key: Key, cmd: bool, ctrl: bool) -> bool {
         let typing = self.cfg.pl_open && !self.list.search.is_empty();
-        match &ev.key {
-            Key::Media(m) => self.media_key(*m),
-            Key::Command(_) => return false,
+        match &key {
             Key::Text(t) if t == " " && !typing => self.toggle_play(),
-            Key::Left if ev.mods.cmd => self.prev(),
-            Key::Right if ev.mods.cmd => self.next(),
+            Key::Left if cmd => self.prev(),
+            Key::Right if cmd => self.next(),
             Key::Left => self.seek_to(self.position - 5.0),
             Key::Right => self.seek_to(self.position + 5.0),
             Key::Up | Key::Down if self.cfg.pl_open => {
-                let down = ev.key == Key::Down;
+                let down = key == Key::Down;
                 let row = match (self.list.selected, down) {
                     (None, _) => self.list.scroll,
                     (Some(r), true) => r + 1,
@@ -740,7 +730,7 @@ impl State {
                 self.list.search.pop();
                 self.list.rebuild(&self.library, &self.queue);
             }
-            Key::Text(t) if self.cfg.pl_open && !ev.mods.cmd && !ev.mods.ctrl => {
+            Key::Text(t) if self.cfg.pl_open && !cmd && !ctrl => {
                 self.list.search.push_str(t);
                 self.list.scroll = 0;
                 self.list.selected = None;
@@ -764,32 +754,28 @@ impl State {
         let mut changed = false;
         let dt = (clock - self.last_frame).clamp(0.0, 0.25) as f32;
 
-        if let Some(rx) = &self.scan {
-            for msg in rx.try_iter().collect::<Vec<_>>() {
-                match msg {
-                    ScanMsg::Progress(n) => self.scanning = Some(n),
-                    ScanMsg::Unchanged => {
-                        self.scanning = None;
-                        self.scan = None;
-                    }
-                    ScanMsg::Done(tracks) => {
-                        self.scanning = None;
-                        self.scan = None;
-                        self.take_library(tracks);
-                    }
+        if let Some(msg) = self.scan.as_ref().and_then(Task::take) {
+            match msg {
+                ScanMsg::Progress(n) => self.scanning = Some(n),
+                ScanMsg::Unchanged => {
+                    self.scanning = None;
+                    self.scan = None;
                 }
-                self.hint();
-                changed = true;
+                ScanMsg::Done(tracks) => {
+                    self.scanning = None;
+                    self.scan = None;
+                    self.take_library(tracks);
+                }
             }
+            self.hint();
+            changed = true;
         }
-        if let Some(rx) = &self.covers
-            && let Ok(cover) = rx.try_recv()
-        {
+        if let Some(cover) = self.covers.as_ref().and_then(Task::take) {
             self.viz.set_cover(cover);
             self.viz_dirty = true;
             self.covers = None;
         }
-        for event in self.engine.events() {
+        if let Some(event) = self.engine.events() {
             changed = true;
             match event {
                 Event::Ended => {
@@ -807,23 +793,12 @@ impl State {
                 }
             }
         }
-        if let Some(rx) = &self.chapter_rx
-            && let Ok(chapters) = rx.try_recv()
-        {
-            self.chapter_rx = None;
+        if let Some(chapters) = self.chapter_task.as_ref().and_then(Task::take) {
+            self.chapter_task = None;
             self.chapters = chapters;
             self.show_chapter();
             changed = true;
         }
-        let commands = self.media.as_ref().map(media::Media::events).unwrap_or_default();
-        for command in commands {
-            changed = true;
-            match command {
-                media::Command::Key(key) => self.media_key(key),
-                media::Command::SeekTo(secs) => self.seek_to(secs),
-            }
-        }
-
         let playing = self.engine.status == Status::Playing;
         if self.engine.status != Status::Stopped {
             let pos = self.engine.position();
@@ -952,7 +927,7 @@ mod tests {
         let mut p = empty_player();
         p.drop_files(std::slice::from_ref(&path));
         let start = Instant::now();
-        while p.chapter_rx.is_some() || p.engine.position() < 0.1 {
+        while p.chapter_task.is_some() || p.engine.position() < 0.1 {
             assert!(start.elapsed() < Duration::from_secs(5));
             p.poll(now(), &mut |_| {});
             std::thread::sleep(Duration::from_millis(20));
@@ -967,7 +942,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(p.engine.position(), jump);
         p.stop();
-        let cfg = serde_json::from_slice(&serde_json::to_vec(&p.cfg).unwrap()).unwrap();
+        let cfg = p.cfg.round_trip();
         drop(p);
         let mut p = State::new(cfg);
         p.menu(&format!("resume:{}", path.display()));
@@ -982,9 +957,10 @@ mod tests {
 
     #[test]
     fn skin_clicks_and_drawer_lifetimes_follow_the_selected_scale() {
-        for scale in [1.0, 1.5, 2.0] {
+        for (menu, scale) in [("scale:1", 1.0), ("scale:1.5", 1.5), ("scale:2", 2.0)] {
             let mut player = empty_player();
-            player.cfg.scale = scale;
+            player.menu(menu);
+            assert_eq!(player.cfg.scale, scale);
             assert_eq!(player.hit(0.0, 0.0), None);
             assert_eq!(player.hit(346.0 * scale, 43.0 * scale), Some(Hit::Play));
             let (x, y) = (285.0 * scale, 225.0 * scale);
