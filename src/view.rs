@@ -7,6 +7,7 @@ use crate::list::{Mode, Row};
 use crate::player::State;
 use crate::skin::{Bitmap, Button, Group};
 use crate::viz;
+use std::borrow::Cow;
 
 #[repr(u32)]
 enum Layer {
@@ -22,7 +23,7 @@ enum Layer {
 }
 
 unsafe extern "C" {
-    fn hs_present(layer: Layer, bytes: *const u8, w: usize, h: usize, x: f32, y: f32);
+    fn hs_present(layer: Layer, bytes: *const u8, w: usize, h: usize, x: f32, y: f32, owned: bool);
     fn hs_text_end(context: *mut std::ffi::c_void);
     fn hs_text(
         context: &mut *mut std::ffi::c_void,
@@ -39,6 +40,23 @@ unsafe extern "C" {
         alignment: f32,
         shadow: bool,
     );
+}
+
+// Static skin data lives for the process lifetime. Each dynamic bitmap is
+// transferred to exactly one CGDataProvider, which releases it on last use.
+fn present(layer: Layer, pixels: Cow<'static, [u8]>, w: usize, h: usize, x: f32, y: f32) {
+    assert_eq!(pixels.len(), w * h * 4);
+    let (bytes, owned) = match pixels {
+        Cow::Borrowed(slice) => (slice.as_ptr(), false),
+        Cow::Owned(vec) => (Box::into_raw(vec.into_boxed_slice()) as *const u8, true),
+    };
+    unsafe { hs_present(layer, bytes, w, h, x, y, owned) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hs_free_pixels(_: *mut std::ffi::c_void, bytes: *const u8, len: usize) {
+    // The provider passes the original boxed slice's pointer and byte count.
+    unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes.cast_mut(), len))) };
 }
 
 struct Canvas {
@@ -63,9 +81,11 @@ impl Canvas {
         Self { context: std::ptr::null_mut(), pixels: vec![0; w * h * 4], w, h, shadow: false }
     }
 
-    fn present(&self, layer: Layer, x: f32, y: f32) {
-        // The layer takes a copy before returning. No Rust pointer escapes.
-        unsafe { hs_present(layer, self.pixels.as_ptr(), self.w, self.h, x, y) }
+    fn present(mut self, layer: Layer, x: f32, y: f32) {
+        let (w, h) = (self.w, self.h);
+        let pixels = std::mem::take(&mut self.pixels);
+        drop(self); // Release any bitmap context before transferring its backing store.
+        present(layer, Cow::Owned(pixels), w, h, x, y);
     }
 
     fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32) {
@@ -239,9 +259,11 @@ pub fn draw(s: &mut State, changed: bool) {
     let skin = &s.skin;
     if s.screen_dirty {
         let b = skin.screen;
+        // Screen frames are reused by incremental renderers. The host copies
+        // them into a surface or immutable fallback before returning.
         let pixels = s.viz.rgba();
         assert_eq!(pixels.len(), b.w * b.h * 4);
-        unsafe { hs_present(Layer::Screen, pixels.as_ptr(), b.w, b.h, l::HEAD_X + l::SCREEN.0, l::SCREEN.1) }
+        unsafe { hs_present(Layer::Screen, pixels.as_ptr(), b.w, b.h, l::HEAD_X + l::SCREEN.0, l::SCREEN.1, false) };
         s.screen_dirty = false;
     }
     if !changed {
@@ -268,7 +290,7 @@ pub fn draw(s: &mut State, changed: bool) {
     }
     if prev.is_none() {
         // The immutable head pixels live for the process lifetime.
-        unsafe { hs_present(Layer::Head, skin.head.pixels.as_ptr(), skin.head.w, skin.head.h, l::HEAD_X, 0.0) }
+        present(Layer::Head, Cow::Borrowed(skin.head.pixels), skin.head.w, skin.head.h, l::HEAD_X, 0.0);
     }
     if prev.is_none_or(|p| p.transport != next.transport) {
         transport(s);
@@ -307,7 +329,7 @@ fn notice(s: &State) {
         notice.label(&n.detail, (14.0, 19.0), w, 8.5, 0x77CE07, 0.5);
         notice.present(Layer::Notice, l::HEAD_X + l::SCREEN.0, l::SCREEN.1 + 101.0);
     } else {
-        unsafe { hs_present(Layer::Notice, std::ptr::null(), 0, 0, 0.0, 0.0) }
+        unsafe { hs_present(Layer::Notice, std::ptr::null(), 0, 0, 0.0, 0.0, false) }
     }
 }
 

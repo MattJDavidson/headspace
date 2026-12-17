@@ -48,7 +48,7 @@ pub fn clock(secs: f64) -> String {
 }
 
 fn matches(t: &Track, needle: &str) -> bool {
-    needle.is_empty() || [&t.title, &t.artist, &t.album].iter().any(|f| f.to_lowercase().contains(needle))
+    needle.is_empty() || [t.title.as_str(), &t.artist, &t.album].iter().any(|f| f.to_lowercase().contains(needle))
 }
 
 impl List {

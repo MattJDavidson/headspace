@@ -89,7 +89,7 @@ impl Viz {
             ramp,
             accum: Vec::new(),
             scratch: Vec::new(),
-            rgba: mask.pixels.to_vec(),
+            rgba: Vec::new(),
             cover: None,
             life: Vec::new(),
             t: 0.0,
@@ -97,7 +97,7 @@ impl Viz {
     }
 
     pub fn rgba(&self) -> &[u8] {
-        &self.rgba
+        if self.rgba.is_empty() { self.mask.pixels } else { &self.rgba }
     }
 
     /// A black screen.
@@ -107,11 +107,17 @@ impl Viz {
         self.scratch = Vec::new();
         self.bars = None;
         self.column = 0;
-        self.rgba.copy_from_slice(self.mask.pixels);
+        self.rgba = Vec::new();
     }
 
     pub fn render(&mut self, preset: usize, an: &Analyzer, dt: f32) {
         self.t += dt;
+        if preset > ALBUM_ART || (preset == ALBUM_ART && self.cover.is_none()) {
+            return self.clear();
+        }
+        if self.rgba.is_empty() {
+            self.rgba.extend_from_slice(self.mask.pixels);
+        }
         if preset != 1 {
             self.life.clear();
         }
@@ -158,7 +164,7 @@ impl Viz {
 
     pub fn set_cover(&mut self, cover: Option<Vec<u8>>) {
         self.cover = cover.map(|mut image| {
-            assert_eq!(image.len(), self.rgba.len());
+            assert_eq!(image.len(), self.mask.pixels.len());
             for (out, mask) in image.as_chunks_mut::<4>().0.iter_mut().zip(self.mask.pixels.as_chunks::<4>().0) {
                 if mask[3] == 0 {
                     *out = [0; 4];
@@ -183,7 +189,9 @@ impl Viz {
         let (top, bottom) = (14usize, h - 6);
         let span = (bottom - top) as f32;
         if self.bars.is_none() {
-            self.clear();
+            self.column = 0;
+            self.accum = Vec::new();
+            self.rgba.copy_from_slice(self.mask.pixels);
             self.bars = Some([(bottom, 0); N]);
         }
         let pixels = self.rgba.as_chunks_mut::<4>().0;
@@ -330,6 +338,20 @@ impl Viz {
 mod tests {
     use super::*;
     use crate::skin::Skin;
+
+    #[test]
+    fn idle_screen_uses_the_read_only_black_bitmap() {
+        let screen = Skin::load().screen;
+        assert!(screen.pixels.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3]));
+        let mut viz = Viz::new(screen);
+        assert_eq!(viz.rgba().as_ptr(), screen.pixels.as_ptr());
+        viz.render(0, &Analyzer::new(), 0.1);
+        let owned = viz.rgba();
+        assert_ne!(owned.as_ptr(), screen.pixels.as_ptr());
+        viz.clear();
+        assert_eq!(viz.rgba.capacity(), 0);
+        assert_eq!(viz.rgba().as_ptr(), screen.pixels.as_ptr());
+    }
 
     #[test]
     fn bars_use_only_the_screen_and_release_feedback_buffers() {

@@ -127,14 +127,15 @@ static bool presentScreen(CALayer *layer, const uint8_t *bytes, size_t w, size_t
     return false;
 }
 
-void hs_present(uint32_t index, const uint8_t *bytes, size_t w, size_t h, float x, float y) {
+extern void hs_free_pixels(void *, const void *, size_t);
+
+void hs_present(uint32_t index, const uint8_t *bytes, size_t w, size_t h, float x, float y, bool owned) {
     CALayer *layer = player.parts[index];
     if (!bytes) {
         layer.contents = nil;
         return;
     }
-    bool fixed = index == HeadLayer;
-    if (fixed && layer.contents)
+    if (!owned && index == HeadLayer && layer.contents)
         return;
     CGRect frame = CGRectMake(x, player.nativeSize.height - y - h, w, h);
     CGPoint position = CGPointMake(x + layer.anchorPoint.x * w, frame.origin.y);
@@ -147,17 +148,27 @@ void hs_present(uint32_t index, const uint8_t *bytes, size_t w, size_t h, float 
     }
     if (index != ScreenLayer || !layer.contents)
         layer.frame = frame;
-    if (index == ScreenLayer && presentScreen(layer, bytes, w, h)) return;
-    // Core Animation may retain pixels beyond the next Rust frame.
-    CFDataRef data = fixed ? CFDataCreateWithBytesNoCopy(NULL, bytes, 4 * w * h, kCFAllocatorNull)
-                           : CFDataCreate(NULL, bytes, 4 * w * h);
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+    // Screen buffers are borrowed only for this call. The head has static
+    // storage and the remaining layers hand over owned, immutable pixels.
+    CGDataProviderRef provider;
+    if (index == ScreenLayer) {
+        if (presentScreen(layer, bytes, w, h)) return;
+        CFDataRef data = CFDataCreate(NULL, bytes, 4 * w * h);
+        if (!data) return;
+        provider = CGDataProviderCreateWithCFData(data);
+        CFRelease(data);
+    } else {
+        provider = CGDataProviderCreateWithData(NULL, bytes, 4 * w * h, owned ? hs_free_pixels : NULL);
+    }
+    if (!provider) {
+        if (owned) hs_free_pixels(NULL, bytes, 4 * w * h);
+        return;
+    }
     CGImageRef image = CGImageCreate(w, h, 8, 32, 4 * w, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast,
                                      provider, NULL, false, kCGRenderingIntentDefault);
     layer.contents = (__bridge id)image;
     CGImageRelease(image);
     CGDataProviderRelease(provider);
-    CFRelease(data);
 }
 
 void hs_text_end(CGContextRef context) {

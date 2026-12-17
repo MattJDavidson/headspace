@@ -7,7 +7,11 @@ fn main() {
     cc::Build::new().file("src/accelerate.c").compile("accelerate");
     println!("cargo:rerun-if-changed=src/trails.c");
     cc::Build::new().file("src/trails.c").flag("-ffp-contract=off").compile("trails");
-    for framework in ["Accelerate", "AppKit", "QuartzCore", "CoreGraphics", "CoreText", "ImageIO", "IOSurface"] {
+    println!("cargo:rerun-if-changed=src/output.c");
+    cc::Build::new().file("src/output.c").compile("output");
+    for framework in
+        ["Accelerate", "AppKit", "QuartzCore", "CoreGraphics", "CoreText", "ImageIO", "IOSurface", "AudioToolbox"]
+    {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 

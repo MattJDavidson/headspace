@@ -95,6 +95,8 @@ def build(revision):
             assert code.count(wait) == 1
             code = code.replace(wait, "crate::WAITS.fetch_add(1, Relaxed); " + wait)
         probe = (HERE / name).read_text()
+        if name == "window.m" and "hs_free_pixels" in code:
+            probe = probe.replace("270, 59);", "270, 59, false);")
         if "IOSurfaceCreate(" in code:
             probe = "#define HS_SURFACES\n" + probe
         if name == "audio.rs" and "struct Stream" in code and "impl Stream" not in code:
